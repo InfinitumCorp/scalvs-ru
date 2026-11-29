@@ -25,7 +25,9 @@
   <link rel="modulepreload" href="src/views/connect.js">
   <link rel="modulepreload" href="src/views/earnings.js">
   <link rel="modulepreload" href="src/views/forecast.js">
-</head>
+  <link rel="stylesheet" href="src/i18n/i18n.css">
+  <script type="module" src="src/i18n/start.js"></script>
+<style id="cid-style">@media (max-width:860px){.cid-desk{display:none}}.cid-slot{display:inline-flex;align-items:center;margin-left:auto}.cid-fixed{position:fixed;top:12px;right:12px;z-index:1000;background:#fff;color:#111820;padding:4px}.cid-side{margin:0 0 10px;font-size:13px}.cid-side .cid-who{max-width:150px}@media (max-width:720px){.cid-slot .cid-who{display:none}}</style></head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
 
@@ -67,6 +69,8 @@
     </div>
   </aside>
   <div id="scrim" class="scrim"></div>
+  <!-- Cumulus://ID account bar: top right on desktop; on phones it sits in the top bar below. -->
+  <div class="cid-fixed cid-desk" data-cumulus-bar></div>
 
   <div class="shell">
     <header class="topbar">
@@ -74,11 +78,14 @@
         <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
       </button>
       <a class="brand-sm" href="#/command" aria-label="SCALVS.ai home"><span class="wordmark">SCALVS.ai<sup class="tm">™</sup></span></a>
-    </header>
+    <span class="cid-slot" data-cumulus-bar data-create="false"></span></header>
     <main id="main" tabindex="-1"><p class="muted" style="text-align:center;margin-top:30vh">Loading…</p></main>
   </div>
 
   <script type="module" src="src/app.js"></script>
+  <!-- The Cumulus://ID account bar: a copy of https://id.cumuluscloud.app/id/bar.js, served from this
+       mirror because Cloudflare is throttled in Russia. -->
+  <script src="/public/cumulus-bar.js" data-client="scalvs" data-issuer="https://id.cumuluscloud.app" defer></script>
 <script src="public/amplitude.vendor.js" defer></script>
 <script src="public/amplitude-boot.js" defer></script>
 </body>
