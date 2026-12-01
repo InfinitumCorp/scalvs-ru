@@ -37,12 +37,21 @@ echo "---- syntax-check and selftest BEFORE any restart ----"
 python3 -m py_compile "$STAGE/cfp-nonstream-proxy.py"
 python3 "$STAGE/cfp-nonstream-proxy.py" --selftest
 bash -n "$STAGE/qwen-loop.sh"
+if [ -f "$STAGE/settings.json" ]; then
+  python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$STAGE/settings.json"
+fi
 echo "SYNTAX_AND_SELFTEST_OK $(ts)"
 
 cp -a "$STAGE/cfp-nonstream-proxy.py" "$ROOT/bin/cfp-nonstream-proxy.py"
 chmod 755 "$ROOT/bin/cfp-nonstream-proxy.py"
 cp -a "$STAGE/qwen-loop.sh" "$ROOT/bin/qwen-loop.sh"
 chmod 700 "$ROOT/bin/qwen-loop.sh"
+# Official Qwen model pin (envKey only; do not print the file).
+if [ -f "$STAGE/settings.json" ]; then
+  mkdir -p "$HOME/.qwen"
+  install -m 600 "$STAGE/settings.json" "$HOME/.qwen/settings.json"
+  python3 -c 'import json; print("QWEN_MODEL="+json.load(open("/home/yc-user/.qwen/settings.json"))["model"]["name"])'
+fi
 
 # Fresh session so we do not continue the cargo-test mcp_execute_command groove.
 # Official --continue remains for later turns in the new loop script.

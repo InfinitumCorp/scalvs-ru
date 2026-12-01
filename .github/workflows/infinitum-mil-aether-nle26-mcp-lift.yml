@@ -41,7 +41,7 @@ jobs:
           bash -n "$NLE/remote-mcp-lift-resume.sh"
           ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'mkdir -p /tmp/mil-nle26-stage /home/yc-user/aether-build/bin /home/yc-user/aether-build/state /home/yc-user/aether-build/logs'
           scp -q "${SSH_OPTS[@]}" \
-            "$NLE/cfp-nonstream-proxy.py" "$NLE/qwen-loop.sh" "$NLE/remote-mcp-lift-resume.sh" \
+            "$NLE/cfp-nonstream-proxy.py" "$NLE/qwen-loop.sh" "$NLE/remote-mcp-lift-resume.sh" "$NLE/settings.json" \
             yc-user@10.130.0.12:/tmp/mil-nle26-stage/
           ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'bash /tmp/mil-nle26-stage/remote-mcp-lift-resume.sh'
           echo "MCP_LIFT_JOB_DONE"

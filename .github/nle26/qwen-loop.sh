@@ -122,7 +122,7 @@ while true; do
   args=(
     --auth-type openai
     --openai-base-url "http://127.0.0.1:20129/v1"
-    --model cfp/moonshotai/kimi-k2.6
+    --model cfp/zai-org/glm-5.2
     --approval-mode yolo
     --max-session-turns 40
     --max-tool-calls 80
@@ -147,17 +147,31 @@ while true; do
   if [ "$rc" -eq 0 ] || [ "$rc" -eq 53 ] || [ "$rc" -eq 55 ]; then
     date -Iseconds > "$FLAG"
   fi
-  # A prose plan ("I'll implement / explore / read") is not work. Require
-  # evidence of a tool call or returned source before clearing the retry flag.
-  if grep -Eiq 'Command: cat |pub fn |pub mod |use crate::|struct |impl |Wrote |tool_result|cat /home/yc-user/aether-build/aether/core/src/' "$STATE_DIR/last-turn.raw" \
-     || grep -Eq 'mcp_read_file parameters:|```(bash|sh|shell)|\[tool arguments=' "$STATE_DIR/last-turn.raw" \
-     || grep -Eiq 'Reviewed:.*(session\.rs|outbox\.rs|lib\.rs)' "$STATE_DIR/last-turn.raw"; then
-    echo "TURN_HAD_WORK=yes"
+  # Once the three core sources have already been read, a proposed `cat` of
+  # lib.rs/session.rs/outbox.rs in stdout is not work. Prefer a dirty tree
+  # or an official write_file/replace actually applied to the Aether clone.
+  dirty=0
+  if git -C "$ROOT/aether" status --porcelain 2>/dev/null | grep -q .; then
+    dirty=1
+  fi
+  wrote=0
+  if grep -Eiq 'Successfully wrote|Wrote (file|contents|to )|File written|Applied [0-9]+ (edit|replacement)|Updated file |name=write_file|name=replace|tool name=write_file|tool name=replace' "$STATE_DIR/last-turn.raw"; then
+    # Do not treat a mere plan that names write_file without an apply result
+    # as success when the tree is still clean; dirty-tree is decisive.
+    if [ "$dirty" -eq 1 ]; then
+      wrote=1
+    elif grep -Eiq 'Successfully wrote|Wrote (file|contents|to )|File written|Applied [0-9]+ (edit|replacement)|Updated file ' "$STATE_DIR/last-turn.raw"; then
+      wrote=1
+    fi
+  fi
+  if [ "$dirty" -eq 1 ] || [ "$wrote" -eq 1 ]; then
+    echo "TURN_HAD_WORK=yes dirty=$dirty wrote=$wrote"
     rm -f "$STATE_DIR/need-tool-retry"
   elif [ -f "$STATE_DIR/core-sources-read" ]; then
-    # File bodies already came back via official tools; a prose-only Qwen stdout
-    # is not a reason to re-issue the review prompt.
-    echo "TURN_HAD_WORK=sources-already-read; keep implement prompt"
+    echo "TURN_HAD_WORK=no-edit; ignore proposed cat; keep update-the-files prompt"
+    rm -f "$STATE_DIR/need-tool-retry"
+  elif grep -Eiq 'Command: cat |tool_result|ÆTHER security core|Device-local queue of texts waiting' "$STATE_DIR/last-turn.raw"; then
+    echo "TURN_HAD_WORK=yes; source-read evidence (core sources not yet marked)"
     rm -f "$STATE_DIR/need-tool-retry"
   else
     echo "TURN_HAD_WORK=maybe-not; prose-only or no tool evidence; review prompt next turn"
