@@ -15,7 +15,7 @@ jobs:
     runs-on: [self-hosted, yandex-ru, russia-web]
     timeout-minutes: 30
     steps:
-      - name: Install Node, OmniRoute, autostart, and probe
+      - name: Install Node, OmniRoute, internal proxy, and probe
         env:
           SSH_KEY: ${{ secrets.YANDEX_INFINITUM_SSH }}
           INITIAL_PASSWORD: ${{ secrets.OMNIROUTE_INITIAL_PASSWORD }}
@@ -31,50 +31,97 @@ jobs:
           chmod 600 "$KEY"
           cleanup() { rm -f "$KEY"; }
           trap cleanup EXIT
-          SSH=(ssh -i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 yc-user@10.130.0.12)
+          SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
+          SSH=(ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12)
+          SCP=(scp "${SSH_OPTS[@]}")
+
+          PROXY_IP=$(ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 | head -n1)
+          PROXY_PORT=8888
+          if [ -z "$PROXY_IP" ]; then
+            echo "could not detect russia-web internal IPv4"
+            exit 1
+          fi
+          echo "russia-web internal IP is $PROXY_IP"
+
+          echo "Installing an internal-only HTTP proxy on russia-web..."
+          if ! command -v tinyproxy >/dev/null 2>&1; then
+            sudo DEBIAN_FRONTEND=noninteractive apt-get update -y
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tinyproxy
+          fi
+          sudo mkdir -p /etc/tinyproxy
+          sudo tee /etc/tinyproxy/tinyproxy-mil.conf >/dev/null <<EOF
+          User tinyproxy
+          Group tinyproxy
+          Port ${PROXY_PORT}
+          Listen ${PROXY_IP}
+          Timeout 600
+          Allow 10.0.0.0/8
+          Allow 127.0.0.1
+          ConnectPort 443
+          ConnectPort 80
+          DisableViaHeader Yes
+          LogLevel warning
+          PidFile /run/tinyproxy/tinyproxy-mil.pid
+          EOF
+          sudo tee /etc/systemd/system/tinyproxy-mil.service >/dev/null <<EOF
+          [Unit]
+          Description=Internal HTTP proxy for Infinitum MIL OmniRoute
+          After=network.target
+          [Service]
+          ExecStart=/usr/bin/tinyproxy -d -c /etc/tinyproxy/tinyproxy-mil.conf
+          Restart=on-failure
+          RestartSec=3
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+          sudo mkdir -p /run/tinyproxy
+          sudo systemctl daemon-reload
+          sudo systemctl enable --now tinyproxy-mil.service
+          sudo systemctl --no-pager --full status tinyproxy-mil.service | sed -n '1,15p'
+          # Confirm the proxy is loopback/VPC only.
+          ss -lnt | awk -v p=":${PROXY_PORT}" '$4 ~ p {print $4}' || true
 
           echo "Copying initial management password (not logged)."
           printf '%s\n' "$INITIAL_PASSWORD" | "${SSH[@]}" "umask 077; mkdir -p ~/.infinitum-secrets; chmod 700 ~/.infinitum-secrets; cat > ~/.infinitum-secrets/DASHBOARD_PASSWORD; chmod 600 ~/.infinitum-secrets/DASHBOARD_PASSWORD"
 
-          "${SSH[@]}" 'bash -s' <<'REMOTE'
-          set -euo pipefail
-          echo "host=$(hostname) user=$(whoami) os=$(lsb_release -ds)"
-          export DEBIAN_FRONTEND=noninteractive
-          echo 'Acquire::ForceIPv4 "true";' | sudo tee /etc/apt/apt.conf.d/99force-ipv4 >/dev/null
-          # Wait out a leftover apt lock from a cancelled install.
-          for i in $(seq 1 36); do
-            if sudo fuser /var/lib/apt/lists/lock /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock >/dev/null 2>&1; then
-              echo "waiting for apt lock ($i)"
-              sleep 5
-            else
-              break
-            fi
-          done
-          if ! command -v node >/dev/null 2>&1; then
-            NEED_NODE=1
-          else
-            NEED_NODE=0
-            node -e 'const [M,m,p]=process.versions.node.split(".").map(Number); if(!(M>22||(M===22&&(m>22||(m===22&&p>=2))))) process.exit(1)' || NEED_NODE=1
-          fi
-          if [ "$NEED_NODE" = 1 ]; then
-            echo "Installing official Node 24 x64 tarball over IPv4..."
-            NODE_VER=v24.11.1
-            curl -fsSL --ipv4 "https://nodejs.org/dist/${NODE_VER}/node-${NODE_VER}-linux-x64.tar.xz" -o /tmp/node-linux-x64.tar.xz
-            sudo tar -C /usr/local --strip-components=1 -xJf /tmp/node-linux-x64.tar.xz
-            rm -f /tmp/node-linux-x64.tar.xz
-            hash -r
-          fi
-          echo "node=$(node --version) npm=$(npm --version)"
+          NODE_VER=v24.11.1
+          PREFIX=/tmp/mil-omniroute-prefix
+          rm -rf "$PREFIX"
+          mkdir -p "$PREFIX"
+          echo "Downloading official Node ${NODE_VER} on russia-web..."
+          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 \
+            -o /tmp/node-linux-x64.tar.xz \
+            "https://nodejs.org/dist/${NODE_VER}/node-${NODE_VER}-linux-x64.tar.xz"
+          tar -C "$PREFIX" --strip-components=1 -xJf /tmp/node-linux-x64.tar.xz
+          echo "Installing OmniRoute into the prefix on russia-web..."
+          "$PREFIX/bin/npm" install -g omniroute --prefix "$PREFIX" --fetch-retries 5
+          test -x "$PREFIX/bin/node"
+          test -x "$PREFIX/bin/omniroute"
+          "$PREFIX/bin/node" --version
+          "$PREFIX/bin/omniroute" --version || true
 
-          if ! command -v omniroute >/dev/null 2>&1; then
-            echo "Installing OmniRoute globally..."
-            sudo npm install -g omniroute --fetch-retry-mintimeout 20000 --fetch-retries 5
-          fi
+          echo "Copying Node and OmniRoute to Infinitum MIL..."
+          tar -C "$PREFIX" -cf /tmp/mil-omniroute-prefix.tar .
+          "${SCP[@]}" /tmp/mil-omniroute-prefix.tar yc-user@10.130.0.12:/tmp/mil-omniroute-prefix.tar
+          rm -f /tmp/mil-omniroute-prefix.tar
+
+          "${SSH[@]}" "PROXY_IP='$PROXY_IP' PROXY_PORT='$PROXY_PORT' bash -s" <<'REMOTE'
+          set -euo pipefail
+          echo "host=$(hostname) user=$(whoami)"
+          sudo mkdir -p /usr/local
+          sudo tar -C /usr/local -xf /tmp/mil-omniroute-prefix.tar
+          rm -f /tmp/mil-omniroute-prefix.tar
+          export PATH="/usr/local/bin:$PATH"
           hash -r
+          echo "node=$(node --version) npm=$(npm --version)"
           echo "omniroute=$(command -v omniroute)"
           omniroute --version || true
 
-          # Bind to loopback only; do not expose 20128.
+          PROXY_URL="http://${PROXY_IP}:${PROXY_PORT}"
+          echo "Using outbound proxy $PROXY_URL"
+          export http_proxy="$PROXY_URL" https_proxy="$PROXY_URL" HTTP_PROXY="$PROXY_URL" HTTPS_PROXY="$PROXY_URL"
+          export no_proxy="127.0.0.1,localhost,10.0.0.0/8" NO_PROXY="127.0.0.1,localhost,10.0.0.0/8"
+
           if curl -sf --max-time 5 http://127.0.0.1:20128/api/monitoring/health >/dev/null 2>&1; then
             echo "OmniRoute already healthy on 127.0.0.1:20128"
           else
@@ -95,26 +142,23 @@ jobs:
 
           if ! curl -sf --max-time 5 http://127.0.0.1:20128/api/monitoring/health >/dev/null 2>&1; then
             echo "HEALTH FAILED"
-            # last 80 lines of any local log, no secrets
-            journalctl --user -u omniroute -n 40 --no-pager 2>/dev/null || true
             ls -la ~/.omniroute 2>/dev/null || true
             exit 1
           fi
 
-          echo "Enabling autostart (systemd user, linger)..."
+          echo "Enabling autostart..."
           omniroute autostart enable || true
-          # Prefer headless in the unit if one was written
           UNIT="$HOME/.config/systemd/user/omniroute.service"
+          mkdir -p "$HOME/.config/systemd/user"
           if [ -f "$UNIT" ]; then
-            if ! grep -q -- '--headless' "$UNIT"; then
-              sed -i 's#omniroute serve#omniroute serve --headless --port 20128#; t; s#ExecStart=.*omniroute#& serve --headless --port 20128#' "$UNIT" || true
-            fi
-            if ! grep -q OMNIROUTE_HEADLESS "$UNIT"; then
-              sed -i '/\[Service\]/a Environment=OMNIROUTE_HEADLESS=1' "$UNIT" || true
+            grep -q OMNIROUTE_HEADLESS "$UNIT" || sed -i '/\[Service\]/a Environment=OMNIROUTE_HEADLESS=1' "$UNIT" || true
+            grep -q -- '--headless' "$UNIT" || sed -i 's#omniroute serve#omniroute serve --headless --port 20128#' "$UNIT" || true
+            if ! grep -q "HTTPS_PROXY=${PROXY_URL}" "$UNIT"; then
+              sed -i "/\[Service\]/a Environment=http_proxy=${PROXY_URL}\nEnvironment=https_proxy=${PROXY_URL}\nEnvironment=HTTP_PROXY=${PROXY_URL}\nEnvironment=HTTPS_PROXY=${PROXY_URL}\nEnvironment=no_proxy=127.0.0.1,localhost,10.0.0.0/8\nEnvironment=NO_PROXY=127.0.0.1,localhost,10.0.0.0/8" "$UNIT" || true
             fi
             systemctl --user daemon-reload || true
           fi
-          loginctl enable-linger "$(whoami)" || true
+          loginctl enable-linger "$(whoami)" || sudo loginctl enable-linger "$(whoami)" || true
           omniroute autostart status || true
           omniroute status || true
 
@@ -126,7 +170,7 @@ jobs:
           echo "===== health body ====="
           curl -sS --max-time 5 http://127.0.0.1:20128/api/monitoring/health || true
           echo
-          echo "===== /v1/models (status only if unauthorized) ====="
+          echo "===== /v1/models ====="
           code=$(curl -sS -o /tmp/models.json -w '%{http_code}' --max-time 8 http://127.0.0.1:20128/v1/models || echo fail)
           echo "GET /v1/models HTTP $code"
           if [ -f /tmp/models.json ]; then
@@ -147,5 +191,7 @@ jobs:
           PY
             rm -f /tmp/models.json
           fi
+          echo "===== proxy egress check (status only) ====="
+          curl -sS -o /dev/null -w "https://example.com HTTP %{http_code}\n" --max-time 15 https://example.com || echo "egress_failed"
           echo INSTALL_STEP_DONE
           REMOTE
