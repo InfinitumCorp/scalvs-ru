@@ -485,10 +485,17 @@ def _extract_tool_call_tags(text: str) -> tuple[str, list]:
 
     <tool_call>mcp_execute_commandcommand="ls -la /path"cwd="/home"</arg_value></tool_call>
     <tool_call>mcp_read_filepath="/path/lib.rs"</arg_value></tool_call>
+    <tool_call>mcp_read_file\n<path>/path/lib.rs</path>\n</mcp_read_file>
     """
     calls: list[dict] = []
     spans: list[tuple[int, int]] = []
-    for m in re.finditer(r"<tool_call>\s*([\s\S]*?)</tool_call>", text, re.I):
+    for m in re.finditer(
+        r"<tool_call>\s*([\s\S]*?)</(?:tool_call|mcp_[A-Za-z0-9_]+|read_file|write_file|"
+        r"run_shell_command|execute_command|list_directory|list_dir|replace|glob|"
+        r"grep_search|read_many_files)>",
+        text,
+        re.I,
+    ):
         inner = (m.group(1) or "").strip()
         name = None
         rest = inner
@@ -504,16 +511,26 @@ def _extract_tool_call_tags(text: str) -> tuple[str, list]:
             if not nm:
                 continue
             name, rest = nm.group(1), (nm.group(2) or "").strip()
-        if not re.search(r"<arg_key>", rest, re.I):
-            rest = re.sub(r"</[A-Za-z0-9_]+>\s*$", "", rest).strip()
+        # Drop a trailing stray close such as </arg_value> only when it has no opener.
+        stray = re.search(r"</([A-Za-z0-9_]+)>\s*$", rest)
+        if stray and not re.search(r"<%s(?:\s|>)" % re.escape(stray.group(1)), rest[:stray.start()], re.I):
+            rest = rest[:stray.start()].rstrip()
         args: dict = {}
         pairs = re.findall(
             r"<arg_key>\s*([^<]+?)\s*</arg_key>\s*<arg_value>\s*([\s\S]*?)\s*</arg_value>",
             rest,
             re.I,
         )
+        xml_pairs = re.findall(
+            r"<([A-Za-z0-9_]+)>\s*([\s\S]*?)\s*</\1>",
+            rest,
+            re.I,
+        )
+        xml_pairs = [(k.lower(), v) for k, v in xml_pairs if k.lower() not in {"arg_key", "arg_value"}]
         if pairs:
             args = {k.strip(): v for k, v in pairs}
+        elif xml_pairs:
+            args = {k: v for k, v in xml_pairs}
         elif rest.startswith("{"):
             try:
                 obj, _n = json.JSONDecoder().raw_decode(rest)
@@ -1129,6 +1146,27 @@ def _selftest() -> int:
     paths = [json.loads(c["arguments"]) for c in calls]
     assert any("STATUS.md" in str(x.get("path") or x.get("file_path") or "") for x in paths), paths
     assert "explore" in text
+
+    # <tool_call>mcp_read_file\n<path>...</path>\n</mcp_read_file> (mismatched close, post-arg_key form)
+    text, calls = extract_tool_calls(
+        "I'll start by exploring the core Rust code structure to understand the current architecture "
+        "and identify where to implement Talk gaps.<tool_call>mcp_read_file\n"
+        "<path>/home/yc-user/aether-build/aether/core/Cargo.toml</path>\n"
+        "</mcp_read_file>"
+    )
+    assert len(calls) == 1, calls
+    assert calls[0]["name"] == "read_file", calls
+    a = json.loads(calls[0]["arguments"])
+    assert "Cargo.toml" in str(a.get("path") or a.get("file_path") or ""), a
+    assert "exploring" in text
+    text, calls = extract_tool_calls(
+        "I'll examine lib.rs.<tool_call>mcp_read_file\n"
+        "<path>/home/yc-user/aether-build/aether/core/src/lib.rs</path>\n"
+        "</mcp_read_file>"
+    )
+    assert calls and calls[0]["name"] == "read_file", calls
+    a = json.loads(calls[0]["arguments"])
+    assert "lib.rs" in str(a.get("path") or a.get("file_path") or ""), a
 
     # compact keeps action at the end under cap
     long = "PAD " * 3000 + "\nRequired: run cargo test and implement Talk gaps."
