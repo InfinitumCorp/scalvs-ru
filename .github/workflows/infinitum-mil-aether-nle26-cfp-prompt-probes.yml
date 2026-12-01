@@ -1,0 +1,42 @@
+name: infinitum-mil-aether-nle26-cfp-prompt-probes
+
+# Temporary dispatch-only: incremental free-CFP prompt probes on MIL.
+# Does not change deploy-yandex.yml. Does not restart OmniRoute or the loop.
+# Does not print secrets. Does not open ports. Does not add providers or keys.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probes:
+    name: incremental CFP prompt probes (no restart)
+    runs-on: [self-hosted, yandex-ru, russia-web]
+    timeout-minutes: 25
+    steps:
+      - name: Checkout NLE-26 scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/nle26
+          sparse-checkout-cone-mode: true
+      - name: Run incremental probes on MIL
+        env:
+          SSH_KEY: ${{ secrets.YANDEX_INFINITUM_SSH }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SSH_KEY:-}" ]; then echo "missing required secrets"; exit 1; fi
+          umask 077
+          KEY=$(mktemp)
+          printf '%s\n' "$SSH_KEY" > "$KEY"
+          chmod 600 "$KEY"
+          cleanup() { rm -f "$KEY"; }
+          trap cleanup EXIT
+          SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=60)
+          NLE="$GITHUB_WORKSPACE/.github/nle26"
+          python3 -m py_compile "$NLE/remote-cfp-prompt-probes.py"
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'mkdir -p /tmp/mil-nle26-stage'
+          scp -q "${SSH_OPTS[@]}" "$NLE/remote-cfp-prompt-probes.py" yc-user@10.130.0.12:/tmp/mil-nle26-stage/remote-cfp-prompt-probes.py
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'python3 /tmp/mil-nle26-stage/remote-cfp-prompt-probes.py'
+          echo "CFP_PROMPT_PROBES_JOB_DONE"
