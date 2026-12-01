@@ -796,6 +796,66 @@ def _extract_prose_reads(text: str, context: str = "") -> tuple[str, list]:
     return text, calls
 
 
+
+def _extract_named_attr_tool_calls(text: str) -> tuple[str, list]:
+    """Lift <tool_call name="mcp_read_file" params="{...}"></tool_call>."""
+    calls: list[dict] = []
+    spans: list[tuple[int, int]] = []
+    pat = re.compile(
+        r'<tool_call\s+([^>]*?)\s*>\s*(.*?)\s*</tool_call>',
+        re.I | re.S,
+    )
+    attr_re = re.compile(
+        r'([A-Za-z_][A-Za-z0-9_]*)\s*=\s*("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')',
+        re.I,
+    )
+    for m in pat.finditer(text):
+        attrs = {}
+        for am in attr_re.finditer(m.group(1) or ""):
+            key = am.group(1).lower()
+            raw = am.group(2)
+            val = raw[1:-1]
+            try:
+                val = bytes(val, "utf-8").decode("unicode_escape")
+            except Exception:
+                val = val.replace('\\"', '"').replace("\\'", "'").replace("\\\\", "\\")
+            attrs[key] = val
+        name = attrs.get("name") or attrs.get("tool_name") or attrs.get("tool")
+        args = {}
+        for key in ("params", "arguments", "args", "parameters"):
+            if key not in attrs:
+                continue
+            blob = (attrs[key] or "").strip()
+            if blob.startswith("{") or blob.startswith("["):
+                try:
+                    obj = json.loads(blob)
+                    if isinstance(obj, dict):
+                        args.update(obj)
+                except Exception:
+                    pass
+            break
+        body = (m.group(2) or "").strip()
+        if not args and body.startswith("{"):
+            try:
+                obj = json.loads(body)
+                if isinstance(obj, dict):
+                    args = obj
+            except Exception:
+                pass
+        if not name:
+            continue
+        canon = _canonical_tool(name, args)
+        if canon:
+            calls.append(canon)
+            spans.append(m.span())
+    if calls:
+        new = text
+        for a, b in reversed(spans):
+            new = new[:a] + new[b:]
+        text = new.strip()
+    return text, calls
+
+
 def extract_tool_calls(text: str, context: str | None = None) -> tuple[str, list]:
     """Lift common CFP text envelopes into OpenAI tool_calls. Conservative."""
     if not text or not text.strip():
@@ -933,6 +993,8 @@ def extract_tool_calls(text: str, context: str | None = None) -> tuple[str, list
         text, calls = _extract_execute_blocks(text)
     if not calls:
         text, calls = _extract_prose_reads(text, context or "")
+    if not calls:
+        text, calls = _extract_named_attr_tool_calls(text)
 
     # Remap mcp_* names from any earlier lift path into official Qwen tools.
     normalized = []
@@ -1465,6 +1527,20 @@ def _selftest() -> int:
     )
     assert len(calls) == 1 and calls[0]["name"] == "read_file", calls
     assert json.loads(calls[0]["arguments"])["path"].endswith("/src/lib.rs")
+
+    # <tool_call name="mcp_read_file" params="{...}"> used after the 13:47 Europe/Moscow turns
+    text, calls = extract_tool_calls(
+        "I'll read the key source files to understand the current Aether implementation structure.\n\n"
+        "<tool_calls>\n\n"
+        '<tool_call name="mcp_read_file" params="{\\"path\\": \\"/home/yc-user/aether-build/aether/core/src/lib.rs\\"}">\n\n'
+        "</tool_call>\n"
+        "</tool_calls>\n"
+    )
+    assert len(calls) == 1, calls
+    assert calls[0]["name"] == "read_file", calls
+    a = json.loads(calls[0]["arguments"])
+    assert a.get("path", "").endswith("/src/lib.rs"), a
+    assert "I'll read" in text
 
     # compact keeps a prior find/tool result across a large --continue instruction (post-502).
     listing = "[tool result name=run_shell_command id=call_x]\n" + find_ctx + ("src/foo.rs\n" * 40)
