@@ -437,6 +437,67 @@ def _extract_xml_envelopes(text: str) -> tuple[str, list]:
     return text, calls
 
 
+
+KNOWN_TOOL_NAMES = tuple(sorted(
+    set(MCP_TO_QWEN.keys()) | {
+        "run_shell_command", "write_file", "read_file", "replace",
+        "list_directory", "glob", "grep_search", "read_many_files",
+    },
+    key=len,
+    reverse=True,
+))
+
+
+def _extract_tool_call_tags(text: str) -> tuple[str, list]:
+    """Lift <tool_call>...</tool_call>, including mashed forms such as:
+
+    <tool_call>mcp_execute_commandcommand="ls -la /path"cwd="/home"</arg_value></tool_call>
+    <tool_call>mcp_read_filepath="/path/lib.rs"</arg_value></tool_call>
+    """
+    calls: list[dict] = []
+    spans: list[tuple[int, int]] = []
+    for m in re.finditer(r"<tool_call>\s*([\s\S]*?)</tool_call>", text, re.I):
+        inner = (m.group(1) or "").strip()
+        # drop a trailing stray close tag like </arg_value>
+        inner = re.sub(r"</[A-Za-z0-9_]+>\s*$", "", inner).strip()
+        name = None
+        rest = inner
+        lower = inner
+        for kn in KNOWN_TOOL_NAMES:
+            if lower.lower().startswith(kn.lower()):
+                name = kn
+                rest = inner[len(kn):].lstrip()
+                break
+        if not name:
+            # <tool_call>name(k=v)</tool_call> or name\n{json}
+            nm = re.match(r"([A-Za-z_][A-Za-z0-9_.]*)\s*([\s\S]*)", inner)
+            if not nm:
+                continue
+            name, rest = nm.group(1), (nm.group(2) or "").strip()
+        args: dict = {}
+        if rest.startswith("{"):
+            try:
+                obj, _n = json.JSONDecoder().raw_decode(rest)
+                if isinstance(obj, dict):
+                    args = obj
+            except Exception:
+                args = _parse_fn_args(rest)
+        elif rest.startswith("(") and rest.endswith(")"):
+            args = _parse_fn_args(rest[1:-1])
+        else:
+            args = _parse_fn_args(rest)
+        canon = _canonical_tool(name, args)
+        if canon:
+            calls.append(canon)
+            spans.append(m.span())
+    if calls:
+        new = text
+        for a, b in reversed(spans):
+            new = new[:a] + new[b:]
+        text = new.strip()
+    return text, calls
+
+
 def extract_tool_calls(text: str) -> tuple[str, list]:
     """Lift common CFP text envelopes into OpenAI tool_calls. Conservative."""
     if not text or not text.strip():
@@ -501,7 +562,9 @@ def extract_tool_calls(text: str) -> tuple[str, list]:
                 else:
                     text = ""
 
-    # <tool_call>name(k=v, ...)</tool_call> or <tool_call>name\n{json}</tool_call>
+    # <tool_call>name(k=v, ...)</tool_call> including mashed mcp_* key="value" forms
+    if not calls:
+        text, calls = _extract_tool_call_tags(text)
     if not calls:
         for tm in re.finditer(r"<tool_call>\s*([A-Za-z0-9_.-]+)\s*(?:\((.*?)\))?\s*(?:(\{.*?\})\s*)?</tool_call>", text, re.S):
             name = tm.group(1)
@@ -853,6 +916,22 @@ def _selftest() -> int:
         "<read_file>\n<path>/home/yc-user/aether-build/aether/core/src</path>\n</read_file>\n"
     )
     assert calls and calls[0]["name"] == "list_directory", calls
+    # Mashed <tool_call>mcp_execute_commandcommand="..."cwd="..."</arg_value></tool_call>
+    text, calls = extract_tool_calls(
+        "I'll explore the Aether core structure to understand where to implement Talk features."
+        "<tool_call>mcp_execute_commandcommand=\"ls -la /home/yc-user/aether-build/aether/core/src/\"cwd=\"/home/yc-user/aether-build\"</arg_value></tool_call>"
+    )
+    assert len(calls) == 1, calls
+    assert calls[0]["name"] == "run_shell_command", calls
+    a = json.loads(calls[0]["arguments"])
+    assert "ls -la" in a["command"] and "core/src" in a["command"], a
+    assert "Talk features" in text
+    _, calls = extract_tool_calls(
+        '<tool_call>mcp_read_filepath="/home/yc-user/aether-build/aether/core/src/lib.rs"</arg_value></tool_call>'
+    )
+    assert calls and calls[0]["name"] == "read_file", calls
+    r = json.loads(calls[0]["arguments"])
+    assert "lib.rs" in (r.get("path") or r.get("file_path")), r
     # compact keeps action at the end under cap
     long = "PAD " * 3000 + "\nRequired: run cargo test and implement Talk gaps."
     kept, info = compact_messages([{"role": "user", "content": long}])
