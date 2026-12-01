@@ -22,8 +22,9 @@ PORT = 20129
 TIMEOUT = 300
 CFP_MAX_CHARS = 5500
 STICKY = (
-    "REQUIRED NEXT ACTION: Do not only re-read NLE-26.md or STATUS.md. "
-    "Run a command, edit a source file, or update STATUS.md with a concrete result or blocker."
+    "REQUIRED NEXT ACTION: Cargo test already passed. Do not re-run it. "
+    "Implement Talk gaps (offline delivery, browser receipts, voice/video/PTT) in Aether Rust now. "
+    "Issued tool calls are executed; do not only print mcp_* text."
 )
 TOOL_RESULT_CAP = 1800
 
@@ -172,6 +173,219 @@ def _as_args(obj) -> str:
         return json.dumps({"value": str(obj)})
 
 
+
+MCP_TO_QWEN = {
+    "mcp_execute_command": "run_shell_command",
+    "mcp_run_command": "run_shell_command",
+    "mcp_run_shell": "run_shell_command",
+    "mcp_shell": "run_shell_command",
+    "mcp_bash": "run_shell_command",
+    "mcp_run_shell_command": "run_shell_command",
+    "execute_command": "run_shell_command",
+    "mcp_read_file": "read_file",
+    "mcp_read": "read_file",
+    "mcp_write_file": "write_file",
+    "mcp_write_to_file": "write_file",
+    "mcp_create_file": "write_file",
+    "mcp_edit_file": "replace",
+    "mcp_replace": "replace",
+    "mcp_search_replace": "replace",
+    "mcp_list_directory": "list_directory",
+    "mcp_list_dir": "list_directory",
+    "mcp_ls": "list_directory",
+    "mcp_glob": "glob",
+    "mcp_glob_search": "glob",
+    "mcp_grep": "grep_search",
+    "mcp_grep_search": "grep_search",
+    "mcp_search": "grep_search",
+}
+
+SHELL_TOOLS = {"run_shell_command"}
+PATH_TOOLS = {"read_file", "write_file", "replace", "list_directory"}
+
+
+def _normalize_args(name: str, args) -> dict:
+    if not isinstance(args, dict):
+        if name in SHELL_TOOLS and isinstance(args, str):
+            return {"command": args}
+        return {}
+    out = dict(args)
+    if "path" not in out:
+        for k in ("file_path", "filepath", "file", "target_file"):
+            if out.get(k):
+                out["path"] = out[k]
+                break
+    if name in PATH_TOOLS and "file_path" not in out and out.get("path"):
+        out["file_path"] = out["path"]
+    if name in SHELL_TOOLS:
+        if not str(out.get("command") or "").strip():
+            for k in ("cmd", "command_line", "shell", "bash", "script"):
+                if out.get(k):
+                    out["command"] = out[k]
+                    break
+    if name == "write_file" and "content" not in out:
+        for k in ("contents", "text", "body"):
+            if k in out:
+                out["content"] = out[k]
+                break
+    if name == "replace":
+        if "old_string" not in out:
+            for k in ("old_str", "oldText", "old_text"):
+                if k in out:
+                    out["old_string"] = out[k]
+                    break
+        if "new_string" not in out:
+            for k in ("new_str", "newText", "new_text"):
+                if k in out:
+                    out["new_string"] = out[k]
+                    break
+    return out
+
+
+def _canonical_tool(name, args):
+    if not name:
+        return None
+    raw = str(name).strip()
+    mapped = MCP_TO_QWEN.get(raw.lower(), raw)
+    mapped_args = _normalize_args(mapped, args)
+    if mapped in SHELL_TOOLS and not str(mapped_args.get("command") or "").strip():
+        return None
+    if mapped in PATH_TOOLS and not (mapped_args.get("path") or mapped_args.get("file_path")):
+        return None
+    if mapped == "write_file" and "content" not in mapped_args:
+        return None
+    return {"name": mapped, "arguments": _as_args(mapped_args)}
+
+
+def _extract_mcp_envelopes(text: str) -> tuple[str, list]:
+    """Lift inert text envelopes like:
+
+    **Executing:**
+    mcp_execute_command
+    {"command": "cargo test"}
+
+    mcp_read_file
+    {"file_path": "/path/to/file"}
+    """
+    calls: list[dict] = []
+    spans: list[tuple[int, int]] = []
+    name_re = re.compile(
+        r"(?:^|\n)(?:[ \t]*\*\*Executing:\*\*[ \t]*\n)?[ \t]*(mcp_[A-Za-z0-9_]+|execute_command)\b[ \t]*[:：]?",
+        re.I,
+    )
+    pos = 0
+    while True:
+        m = name_re.search(text, pos)
+        if not m:
+            break
+        name = m.group(1)
+        cursor = m.end()
+        # skip spaces and at most one newline + whitespace
+        while cursor < len(text) and text[cursor] in " \t":
+            cursor += 1
+        if cursor < len(text) and text[cursor] == "\n":
+            cursor += 1
+            while cursor < len(text) and text[cursor] in " \t":
+                cursor += 1
+        args: dict = {}
+        end = cursor
+        rest = text[cursor:]
+        consumed = False
+        # fenced JSON or shell after the name
+        fm = re.match(r"```(?:json)?\s*\n(\{[\s\S]*?\})\s*```", rest)
+        sm = re.match(r"```(?:bash|sh|shell|zsh|console)\s*\n([\s\S]*?)```", rest, re.I)
+        if fm:
+            try:
+                obj = json.loads(fm.group(1))
+                if isinstance(obj, dict):
+                    args = obj
+            except Exception:
+                args = {}
+            end = cursor + fm.end()
+            consumed = True
+        elif sm:
+            cmd = _clean_shell_fence(sm.group(1))
+            if cmd:
+                args = {"command": cmd}
+            end = cursor + sm.end()
+            consumed = True
+        elif rest.startswith("{") or rest.lstrip().startswith("{"):
+            j = rest.find("{")
+            try:
+                obj, n = json.JSONDecoder().raw_decode(rest[j:])
+                if isinstance(obj, dict):
+                    args = obj
+                end = cursor + j + n
+                consumed = True
+            except Exception:
+                consumed = False
+        if not consumed:
+            # same-line function-call form: mcp_read_file(file_path="...")
+            after_name = text[m.end():]
+            pm = re.match(r"[ \t]*\((.*)\)", after_name, re.S)
+            # only if the ( is before a newline or JSON
+            if pm and after_name.lstrip().startswith("("):
+                args = _parse_fn_args(pm.group(1))
+                end = m.end() + pm.end()
+                consumed = True
+        if not consumed:
+            # bare line(s) after the tool name
+            lines = rest.splitlines()
+            bare = []
+            taken = 0
+            for ln in lines:
+                if not ln.strip():
+                    if bare:
+                        break
+                    taken += 1
+                    continue
+                if re.match(r"^(mcp_[A-Za-z0-9_]+|execute_command)\b", ln.strip(), re.I):
+                    break
+                if ln.strip().startswith("**"):
+                    break
+                bare.append(ln)
+                taken += 1
+                lname = name.lower()
+                if lname in {"mcp_read_file", "mcp_read"}:
+                    break
+            if bare:
+                blob = "\n".join(bare).strip()
+                lname = name.lower()
+                if lname in {
+                    "mcp_execute_command",
+                    "mcp_run_command",
+                    "mcp_shell",
+                    "mcp_bash",
+                    "execute_command",
+                    "mcp_run_shell",
+                    "mcp_run_shell_command",
+                }:
+                    args = {"command": blob}
+                elif lname in {"mcp_read_file", "mcp_read"}:
+                    args = {"path": blob.splitlines()[0].strip()}
+                end = cursor + (0 if not rest else len("\n".join(lines[:taken])))
+                if taken and taken < len(lines):
+                    # account for newlines between taken lines
+                    piece = "\n".join(lines[:taken])
+                    end = cursor + len(piece)
+        canon = _canonical_tool(name, args)
+        if canon:
+            calls.append(canon)
+            spans.append((m.start(), max(end, m.end())))
+            pos = max(end, m.end())
+            if pos <= m.start():
+                pos = m.end() + 1
+        else:
+            pos = m.end() + 1
+
+    if calls:
+        new = text
+        for a, b in reversed(spans):
+            new = new[:a] + new[b:]
+        text = new.strip()
+    return text, calls
+
+
 def extract_tool_calls(text: str) -> tuple[str, list]:
     """Lift common CFP text envelopes into OpenAI tool_calls. Conservative."""
     if not text or not text.strip():
@@ -291,6 +505,24 @@ def extract_tool_calls(text: str) -> tuple[str, list]:
                     "arguments": _as_args({"command": cmd, "description": "command from model shell fence"}),
                 })
                 text = (text[: fm.start()] + text[fm.end() :]).strip()
+
+    if not calls:
+        text, calls = _extract_mcp_envelopes(text)
+
+    # Remap mcp_* names from any earlier lift path into official Qwen tools.
+    normalized = []
+    for c in calls:
+        raw_args = c.get("arguments")
+        try:
+            args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+        except Exception:
+            args = {}
+        canon = _canonical_tool(c.get("name"), args)
+        if canon:
+            normalized.append(canon)
+        elif c.get("name"):
+            normalized.append(c)
+    calls = normalized
 
     return text, calls
 
@@ -516,6 +748,38 @@ def _selftest() -> int:
     _, calls = extract_tool_calls('run_shell_command(command="git status", is_background=false)')
     assert calls[0]["name"] == "run_shell_command"
     assert json.loads(calls[0]["arguments"])["command"] == "git status"
+    # mcp_read_file text envelope (the stalled-loop format)
+    text, calls = extract_tool_calls(
+        "I will read STATUS.md and then implement Talk gaps.\n\n"
+        "**Executing:**\n"
+        "mcp_read_file\n"
+        '{"file_path": "/home/yc-user/aether-build/state/STATUS.md"}\n'
+    )
+    assert len(calls) == 1, calls
+    assert calls[0]["name"] == "read_file", calls
+    args = json.loads(calls[0]["arguments"])
+    assert args.get("path") == "/home/yc-user/aether-build/state/STATUS.md" or args.get("file_path") == "/home/yc-user/aether-build/state/STATUS.md", args
+    assert "Talk gaps" in text
+    # mcp_execute_command + JSON (the cargo-test stall format)
+    _, calls = extract_tool_calls(
+        "I will re-run the tests.\n\n"
+        "mcp_execute_command\n"
+        '{"command": "cd /home/yc-user/aether-build/aether/core && CARGO_BUILD_JOBS=1 cargo test"}\n'
+    )
+    assert len(calls) == 1, calls
+    assert calls[0]["name"] == "run_shell_command", calls
+    args = json.loads(calls[0]["arguments"])
+    assert "cargo test" in args["command"], args
+    # mcp_execute_command with a bare command line
+    _, calls = extract_tool_calls("mcp_execute_command\nls -la /home/yc-user/aether-build/aether/core\n")
+    assert calls and "ls -la" in json.loads(calls[0]["arguments"])["command"]
+    # mcp_write_file with nested braces in content
+    payload = json.dumps({"file_path": "/tmp/demo.rs", "content": "fn hello() { println!(\"x\"); }"})
+    _, calls = extract_tool_calls("mcp_write_file\n" + payload + "\n")
+    assert calls[0]["name"] == "write_file", calls
+    wargs = json.loads(calls[0]["arguments"])
+    assert "demo.rs" in (wargs.get("path") or wargs.get("file_path"))
+    assert "fn hello" in wargs["content"]
     # compact keeps action at the end under cap
     long = "PAD " * 3000 + "\nRequired: run cargo test and implement Talk gaps."
     kept, info = compact_messages([{"role": "user", "content": long}])

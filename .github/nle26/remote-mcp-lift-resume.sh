@@ -1,0 +1,102 @@
+#!/bin/bash
+# Deploy mcp_* lifter on Infinitum MIL. Syntax-check first. Restart loop
+# only after the fix verifies. Never leave the service stopped. No secrets.
+set -uo pipefail
+export PATH="$HOME/.npm-global/bin:$HOME/.local/node/bin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+ROOT=/home/yc-user/aether-build
+ts() { TZ=Europe/Moscow date '+%Y-%m-%d %H:%M:%S Europe/Moscow'; }
+echo "REMOTE_START $(ts)"
+umask 077
+STAGE=/tmp/mil-nle26-stage
+LOG="$ROOT/logs/qwen-loop.log"
+
+echo "---- pre-fix service (do not restart yet) ----"
+echo "SERVICE_BEFORE=$(systemctl --user is-active aether-qwen-code.service || true)"
+echo "MAIN_PID_BEFORE=$(systemctl --user show -p MainPID --value aether-qwen-code.service)"
+echo "PROXY_BEFORE=$(systemctl --user is-active cfp-nonstream-proxy.service || true)"
+echo "---- pre-fix log pattern (sanitized) ----"
+if [ -f "$LOG" ]; then
+  echo "prior_turn_exits=$(grep -cE 'TURN_EXIT=' "$LOG" || true)"
+  grep -E 'QWEN_TURN=|TURN_EXIT=|TURN_HAD_WORK=|mcp_execute_command|mcp_read_file|Executing' "$LOG" | tail -n 50 \
+    | sed -E 's/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g'
+fi
+
+echo "---- syntax-check and selftest BEFORE any restart ----"
+python3 -m py_compile "$STAGE/cfp-nonstream-proxy.py"
+python3 "$STAGE/cfp-nonstream-proxy.py" --selftest
+bash -n "$STAGE/qwen-loop.sh"
+echo "SYNTAX_AND_SELFTEST_OK $(ts)"
+
+cp -a "$STAGE/cfp-nonstream-proxy.py" "$ROOT/bin/cfp-nonstream-proxy.py"
+chmod 755 "$ROOT/bin/cfp-nonstream-proxy.py"
+cp -a "$STAGE/qwen-loop.sh" "$ROOT/bin/qwen-loop.sh"
+chmod 700 "$ROOT/bin/qwen-loop.sh"
+
+# Fresh session so we do not continue the cargo-test mcp_execute_command groove.
+# Official --continue remains for later turns in the new loop script.
+rm -f "$ROOT/state/session-started" "$ROOT/state/first-turn-done" "$ROOT/state/last-turn.txt" "$ROOT/state/last-turn.raw"
+
+# Reload proxy first (lifter lives here; bind/OmniRoute/Chrome unchanged), then the loop.
+# If restart fails, try again so we do not leave the loop stopped.
+restart_ok=0
+systemctl --user restart cfp-nonstream-proxy.service
+sleep 1
+echo "PROXY_AFTER_RESTART=$(systemctl --user is-active cfp-nonstream-proxy.service || true)"
+systemctl --user restart aether-qwen-code.service
+sleep 3
+if systemctl --user is-active --quiet aether-qwen-code.service; then
+  restart_ok=1
+else
+  echo "LOOP_RESTART_FAILED_RETRY $(ts)"
+  systemctl --user reset-failed aether-qwen-code.service 2>/dev/null || true
+  systemctl --user start aether-qwen-code.service || true
+  sleep 3
+  if systemctl --user is-active --quiet aether-qwen-code.service; then
+    restart_ok=1
+  fi
+fi
+echo "SERVICE_AFTER=$(systemctl --user is-active aether-qwen-code.service || true)"
+echo "MAIN_PID_AFTER=$(systemctl --user show -p MainPID --value aether-qwen-code.service)"
+echo "RESTART_OK=$restart_ok"
+ss -ltn | grep -E '20128|20129' || true
+
+echo "---- wait 180s for a post-fix turn that executes tools ----"
+sleep 180
+
+echo "---- post-fix service ----"
+systemctl --user is-active aether-qwen-code.service cfp-nonstream-proxy.service || true
+echo "MAIN_PID_NOW=$(systemctl --user show -p MainPID --value aether-qwen-code.service)"
+systemctl --user status aether-qwen-code.service --no-pager -l | head -18
+pgrep -af 'qwen-loop|qwen |cargo |rustc ' | sed -E 's/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g' | cut -c1-300 || true
+
+echo "---- proxy journal (look for lifted_tool_calls after restart) ----"
+journalctl --user -u cfp-nonstream-proxy.service --since "3 minutes ago" --no-pager \
+  | sed -E 's/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g' | tail -n 60
+
+echo "---- new loop log tail ----"
+sed -E 's/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g' "$LOG" | tail -n 120
+
+echo "---- last-turn excerpt ----"
+if [ -f "$ROOT/state/last-turn.txt" ]; then
+  sed -E 's/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g' "$ROOT/state/last-turn.txt" | tail -n 80
+else
+  echo "last-turn.txt not yet"
+fi
+
+echo "---- STATUS.md head / mtime ----"
+if [ -f "$ROOT/state/STATUS.md" ]; then
+  TZ=Europe/Moscow stat -c 'STATUS_MTIME=%y' "$ROOT/state/STATUS.md"
+  wc -c "$ROOT/state/STATUS.md"
+  sed -n '1,40p' "$ROOT/state/STATUS.md"
+fi
+
+echo "---- git ----"
+git -C "$ROOT/aether" branch --show-current
+git -C "$ROOT/aether" rev-parse HEAD
+git -C "$ROOT/aether" status -sb
+git -C "$ROOT/aether" log --oneline -3
+
+awk '/MemTotal:|MemAvailable:|SwapFree:/ {print}' /proc/meminfo
+df -hT /
+ss -ltn | grep -E '20128|20129' || true
+echo "REMOTE_DONE $(ts)"

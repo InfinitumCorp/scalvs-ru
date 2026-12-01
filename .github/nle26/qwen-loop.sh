@@ -79,6 +79,7 @@ Last turn output (truncated):
 ${last_note}
 
 Required next action:
+- Cargo test already PASSED at 2026-12-01 11:23 Europe/Moscow (97 lib + 5 bin, 1 ignored). Do not re-run cargo test and do not only print mcp_execute_command/mcp_read_file text — tools are executed when emitted.
 - If priority-1 cargo test results are already in STATUS.md, do not re-run cargo test unless you just edited Rust and need to verify a fix. Immediately implement Talk gaps in Aether (durable offline delivery, browser receipts, voice/video/PTT) using Aether's Rust core and protocol (Noise XX + ML-KEM-768). Do not replace that with FabriC's ratchet. Keep ÆTHER MIL branding and the existing visual design; do not restyle UIs. Commercial features (ads, \$FAB/Plus/Stripe, commercial HRVST, Twilio PSTN, paid APIs) stay gated off in MIL builds. Skip Android assembleDebug (no NDK/Java; do not download SDKs).
 - Do not apt-get, apt, or download Android SDKs or SDKs of any kind. A C toolchain (cc) is provided on the host when the STATUS.md cargo section says so; if cc is still missing, record that blocker in STATUS.md and stop retrying package installs.
 - If cargo test is not recorded in STATUS.md, run: cd /home/yc-user/aether-build/aether/core && CARGO_BUILD_JOBS=1 cargo test
