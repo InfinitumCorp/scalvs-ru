@@ -72,6 +72,7 @@ jobs:
             "https://nodejs.org/dist/${NODE_VER}/node-${NODE_VER}-linux-x64.tar.xz"
           tar -C "$PREFIX" --strip-components=1 -xJf /tmp/node-linux-x64.tar.xz
           echo "Installing OmniRoute into the prefix on russia-web..."
+          export PATH="$PREFIX/bin:$PATH"
           "$PREFIX/bin/npm" install -g omniroute --prefix "$PREFIX" --fetch-retries 5
           test -x "$PREFIX/bin/node"
           test -x "$PREFIX/bin/omniroute"
