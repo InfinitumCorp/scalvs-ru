@@ -13,9 +13,9 @@ jobs:
   install:
     name: install OmniRoute on infinitum-mil
     runs-on: [self-hosted, yandex-ru, russia-web]
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
-      - name: Install Node, OmniRoute, internal proxy, and probe
+      - name: Diagnose path, place OmniRoute, and probe
         env:
           SSH_KEY: ${{ secrets.YANDEX_INFINITUM_SSH }}
           INITIAL_PASSWORD: ${{ secrets.OMNIROUTE_INITIAL_PASSWORD }}
@@ -43,7 +43,6 @@ jobs:
           fi
           echo "russia-web internal IP is $PROXY_IP"
 
-          # Privileged steps on russia-web must use yc-user; the runner user has no sudo.
           ADMIN_HOST=""
           for h in 127.0.0.1 10.131.0.24; do
             if ssh "${SSH_OPTS[@]}" "yc-user@${h}" 'echo ok && sudo -n true' >/tmp/admin-ssh-test 2>&1; then
@@ -59,111 +58,107 @@ jobs:
           echo "russia-web yc-user SSH via $ADMIN_HOST"
           SSH_ADMIN=(ssh "${SSH_OPTS[@]}" "yc-user@${ADMIN_HOST}")
 
-          echo "Copying initial management password (not logged)."
           printf '%s\n' "$INITIAL_PASSWORD" | "${SSH_MIL[@]}" "umask 077; mkdir -p ~/.infinitum-secrets; chmod 700 ~/.infinitum-secrets; cat > ~/.infinitum-secrets/DASHBOARD_PASSWORD; chmod 600 ~/.infinitum-secrets/DASHBOARD_PASSWORD"
 
-          NODE_VER=v24.11.1
           PREFIX=/tmp/mil-omniroute-prefix
           if [ ! -x "$PREFIX/bin/omniroute" ] || [ ! -x "$PREFIX/bin/node" ]; then
-            rm -rf "$PREFIX"
-            mkdir -p "$PREFIX"
-            echo "Downloading official Node ${NODE_VER} on russia-web..."
-            curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 \
-              -o /tmp/node-linux-x64.tar.xz \
-              "https://nodejs.org/dist/${NODE_VER}/node-${NODE_VER}-linux-x64.tar.xz"
-            tar -C "$PREFIX" --strip-components=1 -xJf /tmp/node-linux-x64.tar.xz
-            echo "Installing OmniRoute into the prefix on russia-web..."
-            export PATH="$PREFIX/bin:$PATH"
-            "$PREFIX/bin/npm" install -g omniroute --prefix "$PREFIX" --fetch-retries 5
-          else
-            echo "Reusing existing Node/OmniRoute prefix on russia-web."
-            export PATH="$PREFIX/bin:$PATH"
+            echo "prefix missing on russia-web; will not rebuild in this job"
+            ls -la "$PREFIX/bin" 2>/dev/null || true
+            exit 1
           fi
-          test -x "$PREFIX/bin/node"
-          test -x "$PREFIX/bin/omniroute"
+          echo "russia-web prefix is present"
+          export PATH="$PREFIX/bin:$PATH"
           "$PREFIX/bin/node" --version
           "$PREFIX/bin/omniroute" --version || true
 
-          echo "Installing an internal-only HTTP CONNECT proxy as yc-user..."
-          cat > /tmp/mil-http-proxy.js <<'JS'
-          const net = require("net");
-          const http = require("http");
-          const LISTEN = process.env.PROXY_IP || "127.0.0.1";
-          const PORT = Number(process.env.PROXY_PORT || 8888);
-          const allow = (ip) => {
-            const a = (ip || "").replace("::ffff:", "");
-            return a === "127.0.0.1" || a.startsWith("10.");
-          };
-          const server = http.createServer((req, res) => {
-            res.writeHead(403);
-            res.end();
-          });
-          server.on("connect", (req, sock, head) => {
-            if (!allow(req.socket.remoteAddress)) {
-              sock.end();
-              return;
-            }
-            const [host, port] = String(req.url || "").split(":");
-            if (port !== "443" && port !== "80") {
-              sock.end();
-              return;
-            }
-            const dest = net.connect({ host, port: Number(port) }, () => {
-              sock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-              if (head && head.length) dest.write(head);
-              dest.pipe(sock);
-              sock.pipe(dest);
-            });
-            dest.on("error", () => sock.end());
-            sock.on("error", () => dest.end());
-          });
-          server.listen(PORT, LISTEN, () => {
-            console.log(`proxy listening on ${LISTEN}:${PORT}`);
-          });
-          JS
-          "${SSH_ADMIN[@]}" 'mkdir -p "$HOME/mil-http-proxy"'
-          "${SCP[@]}" /tmp/mil-http-proxy.js "yc-user@${ADMIN_HOST}:mil-http-proxy/proxy.js"
-          "${SCP[@]}" "$PREFIX/bin/node" "yc-user@${ADMIN_HOST}:mil-http-proxy/node"
-          "${SSH_ADMIN[@]}" "PROXY_IP='$PROXY_IP' PROXY_PORT='$PROXY_PORT' bash -s" <<'ADMIN'
-          set -euo pipefail
-          chmod 755 "$HOME/mil-http-proxy/node"
-          chmod 644 "$HOME/mil-http-proxy/proxy.js"
-          mkdir -p "$HOME/.config/systemd/user"
-          cat > "$HOME/.config/systemd/user/mil-http-proxy.service" <<EOF
-          [Unit]
-          Description=Internal HTTP proxy for Infinitum MIL OmniRoute
-          After=network.target
-          [Service]
-          Environment=PROXY_IP=${PROXY_IP}
-          Environment=PROXY_PORT=${PROXY_PORT}
-          ExecStart=${HOME}/mil-http-proxy/node ${HOME}/mil-http-proxy/proxy.js
-          Restart=always
-          RestartSec=3
-          [Install]
-          WantedBy=default.target
-          EOF
-          sudo -n loginctl enable-linger "$(whoami)"
-          systemctl --user daemon-reload
-          systemctl --user enable --now mil-http-proxy.service
-          systemctl --user --no-pager --full status mil-http-proxy.service | sed -n '1,20p'
-          ADMIN
+          echo "Ensuring internal HTTP CONNECT proxy is running..."
+          if ! "${SSH_ADMIN[@]}" 'systemctl --user is-active mil-http-proxy.service' >/dev/null 2>&1; then
+            echo "proxy is not active, refusing to continue without it"
+            "${SSH_ADMIN[@]}" 'systemctl --user --no-pager --full status mil-http-proxy.service' || true
+            exit 1
+          fi
+          "${SSH_ADMIN[@]}" 'systemctl --user --no-pager --full status mil-http-proxy.service | sed -n "1,16p"'
 
-          echo "Copying Node and OmniRoute to Infinitum MIL..."
-          tar -C "$PREFIX" -cf /tmp/mil-omniroute-prefix.tar .
-          "${SCP[@]}" /tmp/mil-omniroute-prefix.tar yc-user@10.130.0.12:/tmp/mil-omniroute-prefix.tar
-          rm -f /tmp/mil-omniroute-prefix.tar
+          echo "===== MIL diagnose ====="
+          "${SSH_MIL[@]}" 'bash -s' <<'DIAG'
+          set +e
+          echo "host=$(hostname) user=$(whoami)"
+          df -h / /tmp /usr /home
+          echo "--- inodes ---"
+          df -i / /tmp /usr
+          echo "--- /usr/local ---"
+          ls -la /usr/local
+          echo "--- /usr/local/bin (first 50) ---"
+          ls -la /usr/local/bin 2>/dev/null | head -n 50
+          echo "--- find node/omniroute ---"
+          sudo find /usr/local /tmp /opt /home/yc-user -xdev \( -name node -o -name omniroute \) 2>/dev/null | head -n 80
+          echo "--- du ---"
+          sudo du -sh /usr/local /usr/local/bin /usr/local/lib /tmp /opt 2>/dev/null
+          echo DIAG_DONE
+          DIAG
 
+          echo "===== place OmniRoute on MIL ====="
+          set +e
           "${SSH_MIL[@]}" "PROXY_IP='$PROXY_IP' PROXY_PORT='$PROXY_PORT' bash -s" <<'REMOTE'
           set -euo pipefail
-          echo "host=$(hostname) user=$(whoami)"
-          sudo mkdir -p /usr/local
-          sudo tar -C /usr/local -xf /tmp/mil-omniroute-prefix.tar
-          rm -f /tmp/mil-omniroute-prefix.tar
+          have_bins() { [ -x /usr/local/bin/node ] && [ -x /usr/local/bin/omniroute ]; }
+
+          if have_bins; then
+            echo "bins already present in /usr/local/bin"
+          else
+            echo "/usr/local/bin is missing node or omniroute; searching"
+            FOUND=""
+            while IFS= read -r f; do
+              d=$(dirname "$f")
+              if [ -x "$f" ] && [ -x "$d/omniroute" ]; then
+                FOUND="$f"
+                break
+              fi
+            done < <(sudo find /usr/local /tmp /opt /home/yc-user -xdev -type f -name node 2>/dev/null)
+
+            if [ -n "$FOUND" ]; then
+              SRC=$(cd "$(dirname "$FOUND")/.." && pwd)
+              echo "found prefix at $SRC"
+              sudo mkdir -p /usr/local/bin /usr/local/lib
+              for b in node npm npx omniroute corepack; do
+                if [ -e "$SRC/bin/$b" ]; then
+                  sudo ln -sfn "$SRC/bin/$b" "/usr/local/bin/$b"
+                fi
+              done
+              # If the prefix is not already under a stable path, move it to /opt.
+              case "$SRC" in
+                /opt/*|/usr/local/*) echo "leaving prefix in $SRC" ;;
+                *)
+                  echo "moving prefix to /opt/mil-omniroute"
+                  sudo rm -rf /opt/mil-omniroute
+                  sudo mkdir -p /opt
+                  sudo mv "$SRC" /opt/mil-omniroute
+                  SRC=/opt/mil-omniroute
+                  for b in node npm npx omniroute corepack; do
+                    if [ -e "$SRC/bin/$b" ]; then
+                      sudo ln -sfn "$SRC/bin/$b" "/usr/local/bin/$b"
+                    fi
+                  done
+                  ;;
+              esac
+            else
+              echo "NEED_RECOPY"
+              exit 42
+            fi
+          fi
+
+          if ! have_bins; then
+            echo "bins still missing after relink"
+            ls -la /usr/local/bin || true
+            exit 1
+          fi
           export PATH="/usr/local/bin:$PATH"
           hash -r
-          echo "node=$(node --version) npm=$(npm --version)"
+          echo "node=$(command -v node) $(node --version)"
+          echo "npm=$(command -v npm) $(npm --version)"
           echo "omniroute=$(command -v omniroute)"
           omniroute --version || true
+          ls -la /usr/local/bin/node /usr/local/bin/npm /usr/local/bin/omniroute
 
           PROXY_URL="http://${PROXY_IP}:${PROXY_PORT}"
           echo "Using outbound proxy $PROXY_URL"
@@ -177,25 +172,27 @@ jobs:
             INITIAL_PASSWORD="$(cat ~/.infinitum-secrets/DASHBOARD_PASSWORD)"
             export INITIAL_PASSWORD
             export OMNIROUTE_HEADLESS=1
-            omniroute serve --headless --port 20128 --daemon
+            /usr/local/bin/omniroute serve --headless --port 20128 --daemon
+            ok=0
             for i in $(seq 1 60); do
               if curl -sf --max-time 3 http://127.0.0.1:20128/api/monitoring/health >/dev/null 2>&1; then
-                echo "health ok after ${i}s"
+                echo "health ok after ${i} tries"
+                ok=1
                 break
               fi
               sleep 2
             done
             unset INITIAL_PASSWORD
-          fi
-
-          if ! curl -sf --max-time 5 http://127.0.0.1:20128/api/monitoring/health >/dev/null 2>&1; then
-            echo "HEALTH FAILED"
-            ls -la ~/.omniroute 2>/dev/null || true
-            exit 1
+            if [ "$ok" != 1 ]; then
+              echo "HEALTH FAILED"
+              ls -la ~/.omniroute 2>/dev/null || true
+              journalctl --user -u omniroute --no-pager -n 80 2>/dev/null || true
+              exit 1
+            fi
           fi
 
           echo "Enabling autostart..."
-          omniroute autostart enable || true
+          /usr/local/bin/omniroute autostart enable || true
           UNIT="$HOME/.config/systemd/user/omniroute.service"
           mkdir -p "$HOME/.config/systemd/user"
           if [ -f "$UNIT" ]; then
@@ -207,14 +204,14 @@ jobs:
             systemctl --user daemon-reload || true
           fi
           loginctl enable-linger "$(whoami)" || sudo loginctl enable-linger "$(whoami)" || true
-          omniroute autostart status || true
-          omniroute status || true
+          /usr/local/bin/omniroute autostart status || true
+          /usr/local/bin/omniroute status || true
 
           echo "===== providers matching qwen/alibaba ====="
-          omniroute providers available --search qwen 2>&1 | sed -E 's/(sk-[A-Za-z0-9_-]+|Bearer [A-Za-z0-9._-]+)/[redacted]/g' || true
-          omniroute providers available --search alibaba 2>&1 | sed -E 's/(sk-[A-Za-z0-9_-]+|Bearer [A-Za-z0-9._-]+)/[redacted]/g' || true
+          /usr/local/bin/omniroute providers available --search qwen 2>&1 | sed -E 's/(sk-[A-Za-z0-9_-]+|Bearer [A-Za-z0-9._-]+)/[redacted]/g' || true
+          /usr/local/bin/omniroute providers available --search alibaba 2>&1 | sed -E 's/(sk-[A-Za-z0-9_-]+|Bearer [A-Za-z0-9._-]+)/[redacted]/g' || true
           echo "===== configured providers ====="
-          omniroute providers list 2>&1 | sed -E 's/(sk-[A-Za-z0-9_-]+|Bearer [A-Za-z0-9._-]+)/[redacted]/g' || true
+          /usr/local/bin/omniroute providers list 2>&1 | sed -E 's/(sk-[A-Za-z0-9_-]+|Bearer [A-Za-z0-9._-]+)/[redacted]/g' || true
           echo "===== health body ====="
           curl -sS --max-time 5 http://127.0.0.1:20128/api/monitoring/health || true
           echo
@@ -243,3 +240,86 @@ jobs:
           curl -sS -o /dev/null -w "https://example.com HTTP %{http_code}\n" --max-time 15 https://example.com || echo "egress_failed"
           echo INSTALL_STEP_DONE
           REMOTE
+          rc=$?
+          set -e
+          if [ "$rc" -eq 42 ]; then
+            echo "Prefix not found on MIL; recopying compressed from russia-web..."
+            tar -C "$PREFIX" -cf - . | gzip -1 | ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'gzip -dc | sudo tar -C /opt -xf - --one-top-level=mil-omniroute'
+            "${SSH_MIL[@]}" 'sudo mkdir -p /usr/local/bin; for b in node npm npx omniroute corepack; do [ -e /opt/mil-omniroute/bin/$b ] && sudo ln -sfn /opt/mil-omniroute/bin/$b /usr/local/bin/$b; done; test -x /usr/local/bin/node && test -x /usr/local/bin/omniroute; ls -la /usr/local/bin/node /usr/local/bin/omniroute'
+            # Re-run the start/probe half by invoking the same remote script after bins exist.
+            # Fall through by running a second start-only SSH below.
+            "${SSH_MIL[@]}" "PROXY_IP='$PROXY_IP' PROXY_PORT='$PROXY_PORT' bash -s" <<'START'
+          set -euo pipefail
+          export PATH="/usr/local/bin:$PATH"
+          test -x /usr/local/bin/node
+          test -x /usr/local/bin/omniroute
+          echo "node=$(node --version) omniroute=$(omniroute --version || true)"
+          PROXY_URL="http://${PROXY_IP}:${PROXY_PORT}"
+          export http_proxy="$PROXY_URL" https_proxy="$PROXY_URL" HTTP_PROXY="$PROXY_URL" HTTPS_PROXY="$PROXY_URL"
+          export no_proxy="127.0.0.1,localhost,10.0.0.0/8" NO_PROXY="127.0.0.1,localhost,10.0.0.0/8"
+          if curl -sf --max-time 5 http://127.0.0.1:20128/api/monitoring/health >/dev/null 2>&1; then
+            echo "OmniRoute already healthy on 127.0.0.1:20128"
+          else
+            INITIAL_PASSWORD="$(cat ~/.infinitum-secrets/DASHBOARD_PASSWORD)"
+            export INITIAL_PASSWORD OMNIROUTE_HEADLESS=1
+            /usr/local/bin/omniroute serve --headless --port 20128 --daemon
+            ok=0
+            for i in $(seq 1 60); do
+              if curl -sf --max-time 3 http://127.0.0.1:20128/api/monitoring/health >/dev/null 2>&1; then
+                echo "health ok after ${i} tries"
+                ok=1
+                break
+              fi
+              sleep 2
+            done
+            unset INITIAL_PASSWORD
+            [ "$ok" = 1 ] || { echo HEALTH_FAILED; exit 1; }
+          fi
+          /usr/local/bin/omniroute autostart enable || true
+          UNIT="$HOME/.config/systemd/user/omniroute.service"
+          if [ -f "$UNIT" ]; then
+            grep -q OMNIROUTE_HEADLESS "$UNIT" || sed -i '/\[Service\]/a Environment=OMNIROUTE_HEADLESS=1' "$UNIT" || true
+            grep -q -- '--headless' "$UNIT" || sed -i 's#omniroute serve#omniroute serve --headless --port 20128#' "$UNIT" || true
+            if ! grep -q "HTTPS_PROXY=${PROXY_URL}" "$UNIT"; then
+              sed -i "/\[Service\]/a Environment=http_proxy=${PROXY_URL}\nEnvironment=https_proxy=${PROXY_URL}\nEnvironment=HTTP_PROXY=${PROXY_URL}\nEnvironment=HTTPS_PROXY=${PROXY_URL}\nEnvironment=no_proxy=127.0.0.1,localhost,10.0.0.0/8\nEnvironment=NO_PROXY=127.0.0.1,localhost,10.0.0.0/8" "$UNIT" || true
+            fi
+            systemctl --user daemon-reload || true
+          fi
+          loginctl enable-linger "$(whoami)" || sudo loginctl enable-linger "$(whoami)" || true
+          /usr/local/bin/omniroute autostart status || true
+          /usr/local/bin/omniroute status || true
+          echo "===== providers matching qwen/alibaba ====="
+          /usr/local/bin/omniroute providers available --search qwen 2>&1 | sed -E 's/(sk-[A-Za-z0-9_-]+|Bearer [A-Za-z0-9._-]+)/[redacted]/g' || true
+          /usr/local/bin/omniroute providers available --search alibaba 2>&1 | sed -E 's/(sk-[A-Za-z0-9_-]+|Bearer [A-Za-z0-9._-]+)/[redacted]/g' || true
+          echo "===== configured providers ====="
+          /usr/local/bin/omniroute providers list 2>&1 | sed -E 's/(sk-[A-Za-z0-9_-]+|Bearer [A-Za-z0-9._-]+)/[redacted]/g' || true
+          echo "===== health body ====="
+          curl -sS --max-time 5 http://127.0.0.1:20128/api/monitoring/health || true
+          echo
+          echo "===== /v1/models ====="
+          code=$(curl -sS -o /tmp/models.json -w '%{http_code}' --max-time 8 http://127.0.0.1:20128/v1/models || echo fail)
+          echo "GET /v1/models HTTP $code"
+          if [ -f /tmp/models.json ]; then
+            python3 - <<'PY' || true
+          import json
+          try:
+              data=json.load(open("/tmp/models.json"))
+              ids=[]
+              if isinstance(data, dict) and "data" in data:
+                  ids=[m.get("id") for m in data["data"] if isinstance(m, dict)]
+              print("model_count", len(ids))
+              for i in ids[:40]:
+                  print("model", i)
+          except Exception as e:
+              print("models_parse", type(e).__name__)
+          PY
+            rm -f /tmp/models.json
+          fi
+          echo "===== proxy egress check (status only) ====="
+          curl -sS -o /dev/null -w "https://example.com HTTP %{http_code}\n" --max-time 15 https://example.com || echo "egress_failed"
+          echo INSTALL_STEP_DONE
+          START
+          elif [ "$rc" -ne 0 ]; then
+            echo "remote install failed with $rc"
+            exit "$rc"
+          fi
