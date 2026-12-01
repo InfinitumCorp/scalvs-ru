@@ -1,0 +1,106 @@
+name: infinitum-mil-aether-nle26-status
+
+# Temporary dispatch-only job: report NLE-26 Qwen Code / Aether loop status on MIL.
+# Does not change deploy-yandex.yml. Does not print secrets.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  status:
+    name: report NLE-26 status
+    runs-on: [self-hosted, yandex-ru, russia-web]
+    timeout-minutes: 10
+    steps:
+      - name: SSH status (no secrets)
+        env:
+          SSH_KEY: ${{ secrets.YANDEX_INFINITUM_SSH }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SSH_KEY:-}" ]; then echo "missing required secrets"; exit 1; fi
+          umask 077
+          KEY=$(mktemp)
+          printf '%s\n' "$SSH_KEY" > "$KEY"
+          chmod 600 "$KEY"
+          cleanup() { rm -f "$KEY"; }
+          trap cleanup EXIT
+          SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'bash -s' << 'REMOTE'
+          set +e
+          umask 077
+          export PATH="$HOME/.npm-global/bin:$HOME/.local/node/bin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+          ROOT=/home/yc-user/aether-build
+          ts() { date "+%Y-%m-%d %H:%M:%S Europe/Moscow"; }
+          echo "NLE26_STATUS $(ts) host=$(hostname)"
+          echo "---- resources ----"
+          awk "/MemTotal:|MemAvailable:|SwapTotal:|SwapFree:/ {print}" /proc/meminfo
+          df -hT /
+          echo "---- listen (20128/22) ----"
+          ss -ltn | grep -E "20128|:22 " || true
+          echo "---- omniroute health code (body discarded) ----"
+          curl -sS --max-time 5 --noproxy "*" -o /dev/null -w "health_http=%{http_code}\n" http://127.0.0.1:20128/health || echo "health_http=fail"
+          curl -sS --max-time 5 --noproxy "*" -o /dev/null -w "models_noauth_http=%{http_code}\n" http://127.0.0.1:20128/v1/models || true
+          if [ -f "$HOME/.omniroute/.env" ]; then
+            if grep -q "^CLOUDFLARE_PLAYGROUND_CHROME_PATH=" "$HOME/.omniroute/.env"; then
+              WRAP=$(grep "^CLOUDFLARE_PLAYGROUND_CHROME_PATH=" "$HOME/.omniroute/.env" | head -1 | cut -d= -f2-)
+              echo "chrome_wrapper=yes path=$WRAP exists=$([ -e "$WRAP" ] && echo yes || echo no)"
+            else
+              echo "chrome_wrapper=missing_in_env"
+            fi
+          fi
+          echo "---- proxy ----"
+          timeout 5 bash -c "echo >/dev/tcp/10.131.0.24/8888" 2>/dev/null && echo "proxy_tcp=ok" || echo "proxy_tcp=FAILED"
+          echo "---- tool versions ----"
+          command -v node; node -v 2>/dev/null
+          command -v npm; npm -v 2>/dev/null
+          command -v qwen; qwen --version 2>/dev/null || qwen -v 2>/dev/null
+          command -v rustc; rustc --version 2>/dev/null
+          command -v cargo; cargo --version 2>/dev/null
+          echo "NDK_HOME=${ANDROID_NDK_HOME:-unset} NDK_ROOT=${ANDROID_NDK_ROOT:-unset} ANDROID_HOME=${ANDROID_HOME:-unset}"
+          ls -d /opt/android-ndk* "$HOME/Android/Sdk/ndk/"* 2>/dev/null || echo "NDK_PRESENT=no"
+          command -v java; java -version 2>&1 | head -1
+          echo "---- git ----"
+          if [ -d "$ROOT/aether/.git" ]; then
+            echo "AETHER_BRANCH=$(git -C "$ROOT/aether" branch --show-current)"
+            echo "AETHER_SHA=$(git -C "$ROOT/aether" rev-parse HEAD)"
+            echo "AETHER_STATUS="
+            git -C "$ROOT/aether" status -sb
+            git -C "$ROOT/aether" log --oneline -5
+          else
+            echo "AETHER_REPO=missing"
+          fi
+          if [ -d "$ROOT/fabric/.git" ]; then
+            echo "FABRIC_SHA=$(git -C "$ROOT/fabric" rev-parse HEAD)"
+            echo "FABRIC_PUSH_URL=$(git -C "$ROOT/fabric" remote get-url --push origin 2>/dev/null)"
+          else
+            echo "FABRIC_REPO=missing"
+          fi
+          [ -d "$ROOT/hrvst/.git" ] && echo "HRVST_SHA=$(git -C "$ROOT/hrvst" rev-parse HEAD)" || echo "HRVST_REPO=missing"
+          [ -d "$ROOT/eidetic/.git" ] && echo "EIDETIC_SHA=$(git -C "$ROOT/eidetic" rev-parse HEAD)" || echo "EIDETIC_REPO=missing"
+          echo "---- service ----"
+          systemctl --user is-active aether-qwen-code.service; echo "SERVICE_ACTIVE=$?"
+          systemctl --user is-enabled aether-qwen-code.service 2>/dev/null
+          systemctl --user status aether-qwen-code.service --no-pager -l 2>&1 | head -25
+          echo "---- pids ----"
+          pgrep -af "qwen-loop|qwen |cargo |rustc " | sed -E "s/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g" || true
+          echo "---- STATUS.md ----"
+          if [ -f "$ROOT/state/STATUS.md" ]; then
+            wc -l "$ROOT/state/STATUS.md"
+            cat "$ROOT/state/STATUS.md"
+          else
+            echo "STATUS.md not yet written"
+          fi
+          echo "---- qwen-loop.log tail (redacted) ----"
+          if [ -f "$ROOT/logs/qwen-loop.log" ]; then
+            wc -c "$ROOT/logs/qwen-loop.log"
+            sed -E "s/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g; s/(OMNIROUTE_API_KEY|OPENAI_API_KEY|apiKey|api_key)[=:][[:space:]]*[^[:space:]]+/\1=***REDACTED***/g" "$ROOT/logs/qwen-loop.log" | tail -n 120
+          else
+            echo "qwen-loop.log missing"
+          fi
+          ls -la "$ROOT" 2>/dev/null
+          ls -la "$ROOT/logs" "$ROOT/state" 2>/dev/null
+          echo "NLE26_STATUS_DONE $(ts)"
+          REMOTE
+          echo "STATUS_JOB_DONE"
