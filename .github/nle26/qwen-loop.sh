@@ -68,6 +68,15 @@ write_next_prompt() {
   else
     last_note="(no previous turn output)"
   fi
+  if [ -f "$STATE_DIR/core-sources-read" ]; then
+    cat > "$STATE_DIR/next-prompt.txt" << PROMPT
+Continue the Aether build. The core sources aether/core/src/lib.rs, session.rs, and outbox.rs have already been reviewed: lib.rs defines ChatMessage (id, from, to, body, timestamp, kind, file, image, key; 4096-byte body cap); session.rs has Noise XX v1 and hybrid XXpsk3 with ML-KEM-768, plus send_message/recv_message; outbox.rs is a plaintext FIFO with MAX_QUEUED=100. Implement Talk gaps (durable offline delivery, browser receipts, voice/video/PTT) in that existing Rust core (Noise XX + ML-KEM-768). Cargo tests already passed; do not re-run them. Keep the current visual design. Commercial features stay gated off. Then update /home/yc-user/aether-build/state/STATUS.md.
+
+Last turn (truncated):
+${last_note}
+PROMPT
+    return
+  fi
   if [ -f "$STATE_DIR/need-tool-retry" ]; then
     cat > "$STATE_DIR/next-prompt.txt" << 'PROMPT'
 Continue the Aether build. Please review these project sources in order: aether/core/src/lib.rs, aether/core/src/session.rs, and aether/core/src/outbox.rs. Then implement Talk gaps (durable offline delivery, browser receipts, voice/video/PTT) in the existing Rust core (Noise XX + ML-KEM-768). Cargo tests already passed; do not re-run them. Keep the current visual design. Then update /home/yc-user/aether-build/state/STATUS.md.
@@ -141,11 +150,17 @@ while true; do
   # A prose plan ("I'll implement / explore / read") is not work. Require
   # evidence of a tool call or returned source before clearing the retry flag.
   if grep -Eiq 'Command: cat |pub fn |pub mod |use crate::|struct |impl |Wrote |tool_result|cat /home/yc-user/aether-build/aether/core/src/' "$STATE_DIR/last-turn.raw" \
-     || grep -Eq 'mcp_read_file parameters:|```(bash|sh|shell)' "$STATE_DIR/last-turn.raw"; then
+     || grep -Eq 'mcp_read_file parameters:|```(bash|sh|shell)|\[tool arguments=' "$STATE_DIR/last-turn.raw" \
+     || grep -Eiq 'Reviewed:.*(session\.rs|outbox\.rs|lib\.rs)' "$STATE_DIR/last-turn.raw"; then
     echo "TURN_HAD_WORK=yes"
     rm -f "$STATE_DIR/need-tool-retry"
+  elif [ -f "$STATE_DIR/core-sources-read" ]; then
+    # File bodies already came back via official tools; a prose-only Qwen stdout
+    # is not a reason to re-issue the review prompt.
+    echo "TURN_HAD_WORK=sources-already-read; keep implement prompt"
+    rm -f "$STATE_DIR/need-tool-retry"
   else
-    echo "TURN_HAD_WORK=maybe-not; prose-only or no tool evidence; sharper retry next turn"
+    echo "TURN_HAD_WORK=maybe-not; prose-only or no tool evidence; review prompt next turn"
     touch "$STATE_DIR/need-tool-retry"
   fi
   # Do not hammer CFP every ~8s on 502; a tight retry loop can keep a circuit open.

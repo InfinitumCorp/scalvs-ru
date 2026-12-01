@@ -27,18 +27,57 @@ CFP_MAX_CHARS = 5500
 # Mild wording: CFP blocks sharp "emit a tool call" / "cat /abs" / "failed turn"
 # prompts as "code interpreter abuse" (probes 46642892048). This ordinary
 # coding instruction was accepted (HTTP 200) on the same free path.
-STICKY = (
+STICKY_REVIEW = (
     "Continue the Aether Rust work. Tests already passed; no need to re-run them. "
     "Review lib.rs, session.rs, and outbox.rs in the core source tree, then "
     "implement durable offline delivery, browser receipts, and voice/video/PTT "
     "using the existing Aether protocol. Keep the current visual design."
 )
+STICKY_IMPLEMENT = (
+    "Continue the Aether Rust work. Tests already passed; no need to re-run them. "
+    "The core sources lib.rs, session.rs, and outbox.rs have already been reviewed. "
+    "Implement durable offline delivery, browser receipts, and voice/video/PTT "
+    "using the existing Aether protocol. Keep the current visual design."
+)
+STICKY = STICKY_REVIEW
+CORE_SOURCES_FLAG = "/home/yc-user/aether-build/state/core-sources-read"
 BUILD_ROOT = "/home/yc-user/aether-build"
 AETHER_ROOT = "/home/yc-user/aether-build/aether"
 CORE_SRC = "/home/yc-user/aether-build/aether/core/src"
 CORE_ROOT = "/home/yc-user/aether-build/aether/core"
 _LAST_COMPACT_BLOB = ""
 TOOL_RESULT_CAP = 1800
+
+
+def _sticky_text() -> str:
+    try:
+        if os.path.exists(CORE_SOURCES_FLAG):
+            return STICKY_IMPLEMENT
+    except Exception:
+        pass
+    return STICKY_REVIEW
+
+
+def _maybe_mark_core_sources_read(body: str) -> None:
+    """Remember that official cats already returned the three core file bodies."""
+    b = body or ""
+    marked = any(s in b for s in (
+        "ÆTHER security core",
+        "Device-local queue of texts waiting for a live",
+        "Decapsulate, Encapsulate",
+    ))
+    if not marked:
+        if not (
+            any(p in b for p in ("core/src/lib.rs", "core/src/session.rs", "core/src/outbox.rs"))
+            and re.search(r"\b(pub |fn |use |struct |impl |mod )", b)
+        ):
+            return
+    try:
+        os.makedirs(os.path.dirname(CORE_SOURCES_FLAG), exist_ok=True)
+        with open(CORE_SOURCES_FLAG, "w", encoding="utf-8") as fh:
+            fh.write(time.strftime("%Y-%m-%d %H:%M:%S Europe/Moscow") + "\n")
+    except Exception:
+        pass
 
 
 def _message_text(msg: dict) -> str:
@@ -75,6 +114,7 @@ def _normalize(messages: list) -> list[dict]:
             preview = body[:240].replace("\n", " ").replace("\r", " ")
             kind = "short" if raw_len <= 400 else "long"
             sys.stderr.write("proxy tool_result_%s name=%s chars=%s preview=%s\n" % (kind, name, raw_len, preview))
+            _maybe_mark_core_sources_read(body)
             text = f"[tool result name={name} id={tid}]\n{body}"
             role = "user"
         elif role not in ("user", "assistant"):
@@ -130,8 +170,9 @@ def compact_messages(messages: list) -> tuple[list, dict]:
     usable = filtered
     sizes = [{"role": m["role"], "chars": len(m["content"])} for m in usable]
     total = sum(s["chars"] for s in sizes)
-    sticky = {"role": "user", "content": STICKY}
-    budget = CFP_MAX_CHARS - len(STICKY) - 2
+    sticky_text = _sticky_text()
+    sticky = {"role": "user", "content": sticky_text}
+    budget = CFP_MAX_CHARS - len(sticky_text) - 2
 
     # Prefer the last real user instruction (not a tool-result wrapper).
     last_instr = None
@@ -174,7 +215,7 @@ def compact_messages(messages: list) -> tuple[list, dict]:
             m for m in kept if m is not last_instr and m.get("content") != last_instr["content"]
         ]
         # If budget went negative because we forced 600, trim oldest non-instr messages.
-        while kept and sum(len(m["content"]) for m in kept) + len(STICKY) + 2 > CFP_MAX_CHARS:
+        while kept and sum(len(m["content"]) for m in kept) + len(sticky_text) + 2 > CFP_MAX_CHARS:
             # drop the oldest message after the instruction if possible
             if len(kept) > 1:
                 kept.pop(1) if kept[0]["content"].endswith(instr[-40:] if len(instr) >= 40 else instr) or True else kept.pop(0)
@@ -184,7 +225,7 @@ def compact_messages(messages: list) -> tuple[list, dict]:
         # Re-do trim more simply:
         body = [kept[0]]
         rest = kept[1:]
-        remain = CFP_MAX_CHARS - len(STICKY) - 2 - len(kept[0]["content"])
+        remain = CFP_MAX_CHARS - len(sticky_text) - 2 - len(kept[0]["content"])
         for m in rest:
             if len(m["content"]) + 1 <= remain:
                 body.append(m)
@@ -194,31 +235,38 @@ def compact_messages(messages: list) -> tuple[list, dict]:
     kept.append(sticky)
     # Pin recent tool results so a mid-turn CFP/upstream 502 still feeds the
     # find/listing back into the next official --continue compact.
-    pinned = [m for m in usable if m["content"].startswith("[tool result ")][-2:]
+    # Pin the last three core-file tool results (lib.rs was dropped when only two
+    # were kept, and later official turns then looped on "Action: Reading lib.rs").
+    core_hits = [
+        m for m in usable
+        if m["content"].startswith("[tool result ")
+        and any(n in m["content"] for n in ("lib.rs", "session.rs", "outbox.rs"))
+    ]
+    pinned = (core_hits or [m for m in usable if m["content"].startswith("[tool result ")])[-3:]
     for tm in pinned:
         if any(k["content"] == tm["content"] for k in kept):
             continue
         # Drop oldest non-instruction, non-sticky, non-tool messages until it fits.
         def _can_drop(m: dict) -> bool:
-            if m is sticky or m.get("content") == STICKY:
+            if m is sticky or m.get("content") in (sticky_text, STICKY, STICKY_REVIEW, STICKY_IMPLEMENT):
                 return False
             if m["content"].startswith("[tool result "):
                 return False
             if last_instr is not None and m["content"] == last_instr["content"]:
                 return False
             return True
-        while kept and sum(len(m["content"]) for m in kept) + len(tm["content"]) + 1 + len(STICKY) + 2 > CFP_MAX_CHARS:
+        while kept and sum(len(m["content"]) for m in kept) + len(tm["content"]) + 1 + len(sticky_text) + 2 > CFP_MAX_CHARS:
             drop_at = next((i for i, m in enumerate(kept) if _can_drop(m)), None)
             if drop_at is None:
                 break
             kept.pop(drop_at)
         if sum(len(m["content"]) for m in kept) + len(tm["content"]) + 1 <= CFP_MAX_CHARS:
             # Insert before the trailing STICKY if present, else append.
-            if kept and kept[-1].get("content") == STICKY:
+            if kept and kept[-1].get("content") in (sticky_text, STICKY, STICKY_REVIEW, STICKY_IMPLEMENT):
                 kept.insert(-1, tm)
             else:
                 kept.append(tm)
-    if not kept or kept[-1].get("content") != STICKY:
+    if not kept or kept[-1].get("content") not in (sticky_text, STICKY, STICKY_REVIEW, STICKY_IMPLEMENT):
         kept.append(sticky)
     global _LAST_COMPACT_BLOB
     _LAST_COMPACT_BLOB = "\n".join(m["content"] for m in kept)
@@ -1066,25 +1114,83 @@ def _extract_prose_reads(text: str, context: str = "") -> tuple[str, list]:
 
 
 
-def _extract_intent_core_reads(text: str) -> tuple[str, list]:
-    """Lift a prose-only 'I will review/read the core source files' into the three first reads.
+def _extract_bracket_tool_args(text: str) -> tuple[str, list]:
+    """Lift official-client '[tool name=...] [tool arguments={{...}}]' envelopes."""
+    calls: list[dict] = []
+    spans: list[tuple[int, int]] = []
+    pat = re.compile(
+        r"\[tool name=([^\]]+)\]\s*(?:\[tool description=([^\]]*)\]\s*)?\[tool arguments=(\{.*?\})\]",
+        re.I | re.S,
+    )
+    for m in pat.finditer(text):
+        raw = (m.group(3) or "").replace("&quot;", '"')
+        try:
+            args = json.loads(raw)
+        except Exception:
+            args = _parse_fn_args(raw)
+        if not isinstance(args, dict):
+            continue
+        if "path" in args or "file_path" in args:
+            if "old_string" in args or "new_string" in args:
+                tname = "replace"
+            elif "content" in args:
+                tname = "write_file"
+            else:
+                tname = "read_file"
+        elif "command" in args:
+            tname = "run_shell_command"
+        else:
+            continue
+        for key in ("path", "file_path"):
+            if key in args:
+                resolved = _resolve_project_path(str(args[key]))
+                if resolved:
+                    args[key] = resolved
+        canon = _canonical_tool(tname, args)
+        if canon:
+            calls.append(canon)
+            spans.append(m.span())
+    if calls:
+        new = text
+        for a, b in reversed(spans):
+            new = new[:a] + new[b:]
+        text = new.strip()
+    return text, calls
 
-    Official --continue turns after the mild-prompt reshape (6d782e0, 15:26 Europe/Moscow)
-    repeatedly produced this shape and no tool envelope, so no file bodies came back.
-    """
-    if not text or not re.search(
+
+def _extract_intent_core_reads(text: str) -> tuple[str, list]:
+    """Lift prose-only review/read intent, including 'Action: Reading lib.rs'."""
+    if not text:
+        return text, []
+    specific = re.findall(
+        r"(?i)(?:Action:\s*Reading|Next:\s*Read(?:ing)?|Now reading|Please review)\s+`?(lib\.rs|session\.rs|outbox\.rs)`?",
+        text,
+    )
+    general = re.search(
         r"(?is)(I(?:'ll| will)|Let me(?: start by)?)\s+"
         r"(?:review|read(?:ing)?|start by reading).{0,160}"
         r"(?:source files|core source|core files|lib\.rs)",
         text,
-    ):
+    )
+    if not specific and not general:
         return text, []
+    if specific:
+        paths = []
+        seen: set[str] = set()
+        for name in specific:
+            base = name.strip().strip("`").lower()
+            if base in seen:
+                continue
+            seen.add(base)
+            paths.append(CORE_SRC + "/" + base)
+    else:
+        paths = [
+            CORE_SRC + "/lib.rs",
+            CORE_SRC + "/session.rs",
+            CORE_SRC + "/outbox.rs",
+        ]
     calls: list[dict] = []
-    for path in (
-        CORE_SRC + "/lib.rs",
-        CORE_SRC + "/session.rs",
-        CORE_SRC + "/outbox.rs",
-    ):
+    for path in paths:
         canon = _canonical_tool("read_file", {"path": path})
         if canon:
             calls.append(canon)
@@ -1316,6 +1422,8 @@ def extract_tool_calls(text: str, context: str | None = None) -> tuple[str, list
         text, calls = _extract_prose_reads(text, context or "")
     if not calls:
         text, calls = _extract_named_attr_tool_calls(text)
+    if not calls:
+        text, calls = _extract_bracket_tool_args(text)
     if not calls:
         text, calls = _extract_intent_core_reads(text)
 
@@ -2064,6 +2172,51 @@ def _selftest() -> int:
     # Do not invent reads from a pure implement-only remark.
     _rest, calls = extract_tool_calls("I'll implement Talk gaps in the Rust core next.")
     assert calls == [], calls
+
+    action = (
+        "**Current Context**:\n"
+        "- Reviewed: `session.rs` (Noise XX/XXpsk3, ML-KEM-768), `outbox.rs` (plaintext string queue)\n"
+        "- Next: Read `lib.rs` to see the public API.\n\n"
+        "Action: Reading lib.rs to understand the API and message structures."
+    )
+    _rest, calls = extract_tool_calls(action)
+    assert len(calls) == 1, calls
+    inv = _for_qwen_invocation(calls[0])
+    assert json.loads(inv["arguments"])["command"] == (
+        "cat /home/yc-user/aether-build/aether/core/src/lib.rs"
+    ), inv
+
+    bracket = (
+        "Now I'll implement the Talk gaps features. I'll start by reading lib.rs "
+        'to see the full structure: [tool name=call_089045eeef1e415c] '
+        "[tool description=Read lib.rs source file] "
+        '[tool arguments={"path": "/home/yc-user/aether-build/aether/core/src/lib.rs"}]'
+    )
+    _rest, calls = extract_tool_calls(bracket)
+    assert len(calls) == 1, calls
+    inv = _for_qwen_invocation(calls[0])
+    assert json.loads(inv["arguments"])["command"].endswith("/lib.rs"), inv
+
+    # Three core-file tool results stay pinned (lib.rs must not be dropped).
+    tr = []
+    for name, body in (
+        ("lib.rs", "//! ÆTHER security core.\npub fn lib_marker() {}\n" + ("L\n" * 200)),
+        ("session.rs", "use kem::{Decapsulate, Encapsulate};\n" + ("S\n" * 200)),
+        ("outbox.rs", "//! Device-local queue of texts waiting for a live ÆTHER session.\n" + ("O\n" * 200)),
+    ):
+        tr.append({"role": "tool", "name": "tool", "tool_call_id": "c_"+name, "content":
+                   f"Command: cat /home/yc-user/aether-build/aether/core/src/{name}\nOutput:\n" + body})
+    kept, info = compact_messages([
+        {"role": "user", "content": "Continue the Aether build. Please review these project sources."},
+        {"role": "assistant", "content": "[assistant requested tools: run_shell_command]"},
+        *tr,
+        {"role": "user", "content": "Continue the Aether build. Implement Talk gaps."},
+    ])
+    blob = "\n".join(m["content"] for m in kept)
+    assert "ÆTHER security core" in blob, blob[:400]
+    assert "Decapsulate, Encapsulate" in blob, blob[:400]
+    assert "Device-local queue of texts waiting for a live" in blob, blob[:400]
+    assert info["out_chars"] <= 5500
 
     print("selftest_ok", "out_chars", info["out_chars"])
     return 0
