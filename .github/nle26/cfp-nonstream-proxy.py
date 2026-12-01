@@ -35,8 +35,9 @@ STICKY_REVIEW = (
 )
 STICKY_IMPLEMENT = (
     "Continue the Aether Rust work. Tests already passed; no need to re-run them. "
-    "The core sources lib.rs, session.rs, and outbox.rs have already been reviewed. "
-    "Implement durable offline delivery, browser receipts, and voice/video/PTT "
+    "The core sources lib.rs, session.rs, and outbox.rs have already been reviewed, "
+    "and Talk-gap changes have already been drafted. Update those existing sources "
+    "to add durable offline delivery, browser receipts, and voice/video/PTT "
     "using the existing Aether protocol. Keep the current visual design."
 )
 STICKY = STICKY_REVIEW
@@ -49,13 +50,25 @@ _LAST_COMPACT_BLOB = ""
 TOOL_RESULT_CAP = 1800
 
 
-def _sticky_text() -> str:
+def _core_sources_already_read() -> bool:
     try:
-        if os.path.exists(CORE_SOURCES_FLAG):
-            return STICKY_IMPLEMENT
+        return os.path.exists(CORE_SOURCES_FLAG)
     except Exception:
-        pass
+        return False
+
+
+def _sticky_text() -> str:
+    if _core_sources_already_read():
+        return STICKY_IMPLEMENT
     return STICKY_REVIEW
+
+
+def _core_reread_paths() -> tuple[str, ...]:
+    return (
+        CORE_SRC + "/lib.rs",
+        CORE_SRC + "/session.rs",
+        CORE_SRC + "/outbox.rs",
+    )
 
 
 def _maybe_mark_core_sources_read(body: str) -> None:
@@ -1115,31 +1128,81 @@ def _extract_prose_reads(text: str, context: str = "") -> tuple[str, list]:
 
 
 def _extract_bracket_tool_args(text: str) -> tuple[str, list]:
-    """Lift official-client '[tool name=...] [tool arguments={{...}}]' envelopes."""
+    """Lift official-client '[tool name=...] [tool arguments={...}]' envelopes."""
     calls: list[dict] = []
     spans: list[tuple[int, int]] = []
-    pat = re.compile(
-        r"\[tool name=([^\]]+)\]\s*(?:\[tool description=([^\]]*)\]\s*)?\[tool arguments=(\{.*?\})\]",
-        re.I | re.S,
+    start_re = re.compile(
+        r"\[tool name=([^\]]+)\]\s*(?:\[tool description=([^\]]*)\]\s*)?\[tool arguments=",
+        re.I,
     )
-    for m in pat.finditer(text):
-        raw = (m.group(3) or "").replace("&quot;", '"')
-        try:
-            args = json.loads(raw)
-        except Exception:
-            args = _parse_fn_args(raw)
-        if not isinstance(args, dict):
+    pos = 0
+    while pos < len(text):
+        m = start_re.search(text, pos)
+        if not m:
+            break
+        cursor = m.end()
+        chunk = text[cursor:].lstrip()
+        pad = len(text[cursor:]) - len(chunk)
+        args: dict = {}
+        end = cursor
+        if chunk.startswith("{") or chunk.startswith("&quot;") or chunk.startswith("{"):
+            raw = chunk.replace("&quot;", '"') if chunk[:80].find("&quot;") != -1 else chunk
+            if not raw.startswith("{"):
+                pos = m.end() + 1
+                continue
+            try:
+                args, n = json.JSONDecoder().raw_decode(raw)
+                # n is measured on raw; if we substituted &quot;, approximate end on original
+                end = cursor + pad + n
+                if raw is not chunk:
+                    # fall back: find matching bracket close after decoded object
+                    end = cursor + pad + len(chunk) - len(chunk.lstrip())
+                    # better: search from cursor for the closing ] after a JSON object
+                    try:
+                        _obj, n2 = json.JSONDecoder().raw_decode(chunk.replace("&quot;", '"'))
+                        args = _obj
+                        # cannot map n2 to original precisely; consume until ']'.
+                        close = text.find("]", cursor)
+                        if close != -1:
+                            end = close + 1
+                    except Exception:
+                        pass
+                else:
+                    rest = text[end:]
+                    if rest.lstrip().startswith("]"):
+                        end += len(rest) - len(rest.lstrip()) + 1
+            except Exception:
+                args = _parse_fn_args(raw[:4000])
+                end = m.end()
+        if not isinstance(args, dict) or not args:
+            pos = m.end() + 1
             continue
-        if "path" in args or "file_path" in args:
-            if "old_string" in args or "new_string" in args:
-                tname = "replace"
-            elif "content" in args:
-                tname = "write_file"
-            else:
-                tname = "read_file"
+        tname = None
+        raw_name = (m.group(1) or "").strip().lower()
+        aliases = {
+            "mcp_write_file": "write_file",
+            "write_file": "write_file",
+            "search_replace": "replace",
+            "mcp_replace": "replace",
+            "mcp_search_replace": "replace",
+            "apply_edit": "replace",
+            "str_replace": "replace",
+            "replace": "replace",
+            "read_file": "read_file",
+            "run_shell_command": "run_shell_command",
+        }
+        if raw_name in aliases:
+            tname = aliases[raw_name]
+        if "old_string" in args or "new_string" in args:
+            tname = "replace"
+        elif "content" in args and (args.get("path") or args.get("file_path")):
+            tname = "write_file"
+        elif tname is None and (args.get("path") or args.get("file_path")):
+            tname = "read_file"
         elif "command" in args:
             tname = "run_shell_command"
-        else:
+        if not tname:
+            pos = max(end, m.end()) + 1
             continue
         for key in ("path", "file_path"):
             if key in args:
@@ -1149,7 +1212,10 @@ def _extract_bracket_tool_args(text: str) -> tuple[str, list]:
         canon = _canonical_tool(tname, args)
         if canon:
             calls.append(canon)
-            spans.append(m.span())
+            spans.append((m.start(), max(end, m.end())))
+            pos = max(end, m.end())
+        else:
+            pos = m.end() + 1
     if calls:
         new = text
         for a, b in reversed(spans):
@@ -1161,6 +1227,10 @@ def _extract_bracket_tool_args(text: str) -> tuple[str, list]:
 def _extract_intent_core_reads(text: str) -> tuple[str, list]:
     """Lift prose-only review/read intent, including 'Action: Reading lib.rs'."""
     if not text:
+        return text, []
+    # Once official cats have already returned these bodies, do not lift
+    # another triple-read of lib.rs/session.rs/outbox.rs (post-603d7d4 stall).
+    if _core_sources_already_read():
         return text, []
     specific = re.findall(
         r"(?i)(?:Action:\s*Reading|Next:\s*Read(?:ing)?|Now reading|Please review)\s+`?(lib\.rs|session\.rs|outbox\.rs)`?",
@@ -1441,8 +1511,39 @@ def extract_tool_calls(text: str, context: str | None = None) -> tuple[str, list
         elif c.get("name"):
             normalized.append(c)
     calls = normalized
+    if calls and _core_sources_already_read():
+        writes = [c for c in calls if (c.get("name") in {"write_file", "replace"})]
+        if writes:
+            calls = writes
+        else:
+            kept = []
+            for c in calls:
+                if _is_core_reread(c):
+                    continue
+                kept.append(c)
+            calls = kept
 
     return text, calls
+
+
+def _is_core_reread(call: dict) -> bool:
+    """True for a read or cat of the three already-fetched core sources."""
+    name = call.get("name") or ""
+    raw = call.get("arguments")
+    try:
+        args = json.loads(raw) if isinstance(raw, str) else (raw or {})
+    except Exception:
+        args = {}
+    path = str(args.get("file_path") or args.get("path") or "")
+    cmd = str(args.get("command") or "")
+    targets = _core_reread_paths()
+    if name == "read_file" and path in targets:
+        return True
+    if name == "run_shell_command":
+        for t in targets:
+            if ("cat " + t) in cmd or cmd.strip() == "cat " + t:
+                return True
+    return False
 
 
 def _looks_like_shell_cmd(cmd: str) -> bool:
@@ -2217,6 +2318,66 @@ def _selftest() -> int:
     assert "Decapsulate, Encapsulate" in blob, blob[:400]
     assert "Device-local queue of texts waiting for a live" in blob, blob[:400]
     assert info["out_chars"] <= 5500
+
+    # Official write_file/replace envelopes with nested braces in content.
+    wf = (
+        "I'll update session.rs with offline enqueue and receipt handling. "
+        '[tool name=write_file] [tool arguments='
+        '{"file_path": "/home/yc-user/aether-build/aether/core/src/session.rs", '
+        '"content": "pub fn send_message(&mut self, peer: &str) { if true { 1 } }\\n"}]'
+    )
+    _rest, calls = extract_tool_calls(wf)
+    assert len(calls) == 1 and calls[0]["name"] == "write_file", calls
+    a = json.loads(calls[0]["arguments"])
+    assert a["file_path"].endswith("/session.rs"), a
+    assert "pub fn send_message" in a["content"] and "{ if true { 1 } }" in a["content"], a
+    inv = _for_qwen_invocation(calls[0])
+    assert inv["name"] == "write_file", inv
+
+    rp = (
+        '[tool name=replace] [tool arguments='
+        '{"file_path": "/home/yc-user/aether-build/aether/core/src/outbox.rs", '
+        '"old_string": "MAX_QUEUED: usize = 100", '
+        '"new_string": "MAX_QUEUED: usize = 100\\n    // durable offline"}]'
+    )
+    _rest, calls = extract_tool_calls(rp)
+    assert len(calls) == 1 and calls[0]["name"] == "replace", calls
+    inv = _for_qwen_invocation(calls[0])
+    assert inv["name"] == "replace", inv
+    ia = json.loads(inv["arguments"])
+    assert "old_string" in ia and "new_string" in ia, ia
+
+    # Once the three core bodies have been fetched, do not lift another triple cat.
+    import tempfile
+    global CORE_SOURCES_FLAG
+    old_flag = CORE_SOURCES_FLAG
+    fd, CORE_SOURCES_FLAG = tempfile.mkstemp(prefix="nle26-core-read-")
+    os.close(fd)
+    try:
+        _rest, calls = extract_tool_calls(
+            "I'll review the core source files and then implement Talk gaps."
+        )
+        assert calls == [], calls
+        _rest, calls = extract_tool_calls(
+            "Action: Reading lib.rs to understand the API.\n"
+            "Next: Read `session.rs` and `outbox.rs`."
+        )
+        assert calls == [], calls
+        # A well-formed write still lifts.
+        _rest, calls = extract_tool_calls(wf)
+        assert len(calls) == 1 and calls[0]["name"] == "write_file", calls
+        kept, info = compact_messages([
+            {"role": "user", "content": "Continue the Aether build. Update the existing sources."},
+        ])
+        blob = "\n".join(m["content"] for m in kept)
+        assert "already been drafted" in blob, blob
+        assert "Update those existing sources" in blob, blob
+    finally:
+        try:
+            os.remove(CORE_SOURCES_FLAG)
+        except Exception:
+            pass
+        CORE_SOURCES_FLAG = old_flag
 
     print("selftest_ok", "out_chars", info["out_chars"])
     return 0

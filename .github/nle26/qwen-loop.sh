@@ -70,7 +70,7 @@ write_next_prompt() {
   fi
   if [ -f "$STATE_DIR/core-sources-read" ]; then
     cat > "$STATE_DIR/next-prompt.txt" << PROMPT
-Continue the Aether build. The core sources aether/core/src/lib.rs, session.rs, and outbox.rs have already been reviewed: lib.rs defines ChatMessage (id, from, to, body, timestamp, kind, file, image, key; 4096-byte body cap); session.rs has Noise XX v1 and hybrid XXpsk3 with ML-KEM-768, plus send_message/recv_message; outbox.rs is a plaintext FIFO with MAX_QUEUED=100. Implement Talk gaps (durable offline delivery, browser receipts, voice/video/PTT) in that existing Rust core (Noise XX + ML-KEM-768). Cargo tests already passed; do not re-run them. Keep the current visual design. Commercial features stay gated off. Then update /home/yc-user/aether-build/state/STATUS.md.
+Continue the Aether build. The core sources have already been reviewed, and Talk-gap changes have already been drafted (offline outbox enqueue when a session is not live; receive handling for receipts and media). Update the existing files in aether/core/src, especially session.rs and outbox.rs, to add durable offline delivery, browser receipts, and voice/video/PTT in the existing Rust core (Noise XX + ML-KEM-768). No need to re-read lib.rs, session.rs, or outbox.rs. Cargo tests already passed; do not re-run them. Keep the current visual design. Commercial features stay gated off. Then update /home/yc-user/aether-build/state/STATUS.md.
 
 Last turn (truncated):
 ${last_note}
