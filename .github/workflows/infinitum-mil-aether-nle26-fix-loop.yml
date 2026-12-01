@@ -1,0 +1,57 @@
+name: infinitum-mil-aether-nle26-fix-loop
+
+# Temporary dispatch-only: repair a broken line-continuation in qwen-loop.sh
+# and resume the already-proven compacting proxy path. Does not change
+# deploy-yandex.yml, bind, or the Chrome wrapper.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fix-loop:
+    name: repair qwen-loop.sh and resume
+    runs-on: [self-hosted, yandex-ru, russia-web]
+    timeout-minutes: 10
+    steps:
+      - name: Checkout NLE-26 scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/nle26
+          sparse-checkout-cone-mode: true
+      - name: Copy loop script and restart
+        env:
+          SSH_KEY: ${{ secrets.YANDEX_INFINITUM_SSH }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SSH_KEY:-}" ]; then echo "missing required secrets"; exit 1; fi
+          umask 077
+          KEY=$(mktemp)
+          printf '%s\n' "$SSH_KEY" > "$KEY"
+          chmod 600 "$KEY"
+          cleanup() { rm -f "$KEY"; }
+          trap cleanup EXIT
+          SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
+          scp -q "${SSH_OPTS[@]}" "$GITHUB_WORKSPACE/.github/nle26/qwen-loop.sh" yc-user@10.130.0.12:/tmp/mil-nle26-stage/qwen-loop.sh
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'bash -s' << 'REMOTE'
+          set -euo pipefail
+          ts() { date "+%Y-%m-%d %H:%M:%S Europe/Moscow"; }
+          echo "LOOP_FIX_START $(ts)"
+          bash -n /tmp/mil-nle26-stage/qwen-loop.sh
+          cp -a /tmp/mil-nle26-stage/qwen-loop.sh /home/yc-user/aether-build/bin/qwen-loop.sh
+          chmod 700 /home/yc-user/aether-build/bin/qwen-loop.sh
+          # show the invocation is a single command
+          grep -n -A6 'QWEN_BIN' /home/yc-user/aether-build/bin/qwen-loop.sh | head -20
+          systemctl --user restart aether-qwen-code.service
+          sleep 3
+          echo "SERVICE=$(systemctl --user is-active aether-qwen-code.service)"
+          systemctl --user is-active cfp-nonstream-proxy.service
+          ss -ltn | grep -E "20128|20129"
+          sleep 25
+          pgrep -af "qwen-loop|qwen " | cut -c1-300
+          echo "---- log tail ----"
+          tail -n 20 /home/yc-user/aether-build/logs/qwen-loop.log | sed -E "s/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g"
+          echo "LOOP_FIX_DONE $(ts)"
+          REMOTE
