@@ -9,6 +9,7 @@ Code can keep the agent loop going. Bind is 127.0.0.1 only. Never logs secrets.
 from __future__ import annotations
 
 import json
+import time
 import re
 import sys
 import uuid
@@ -768,17 +769,73 @@ def json_to_sse(payload: dict) -> bytes:
     return b"".join(chunks)
 
 
+
+def _http_chunk(data: bytes) -> bytes:
+    if not data:
+        return b""
+    return b"%X\r\n" % len(data) + data + b"\r\n"
+
+
+def _safe_write(handler: BaseHTTPRequestHandler, data: bytes) -> bool:
+    try:
+        handler.wfile.write(data)
+        handler.wfile.flush()
+        return True
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        return False
+
+
+def _sse_open_bytes() -> bytes:
+    """First SSE bytes flushed before the slow Cloudflare Playground call."""
+    comment = b": connected\n\n"
+    chunk = sse_pack({
+        "id": "chatcmpl-open",
+        "object": "chat.completion.chunk",
+        "created": int(time.time()),
+        "model": "cfp/moonshotai/kimi-k2.6",
+        "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+    })
+    return comment + chunk
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt: str, *args) -> None:
         sys.stderr.write("proxy %s %s %s\n" % (self.command, self.path, self.address_string()))
 
+    def _open_sse(self) -> bool:
+        """Flush SSE headers and a first event *before* the slow upstream call."""
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-transform")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            sys.stderr.write("proxy client_closed during sse_headers\n")
+            return False
+        if not _safe_write(self, _http_chunk(_sse_open_bytes())):
+            sys.stderr.write("proxy client_closed during sse_open\n")
+            return False
+        sys.stderr.write("proxy sse_open flushed before upstream\n")
+        return True
+
+    def _finish_sse(self, body: bytes, note: str) -> None:
+        payload = _http_chunk(body) + b"0\r\n\r\n"
+        if not _safe_write(self, payload):
+            sys.stderr.write("proxy client_closed after early_sse %s lift_len=%s\n" % (note, len(body)))
+        else:
+            sys.stderr.write("proxy sse_complete %s lift_len=%s\n" % (note, len(body)))
+
     def _forward(self, coerce_stream: bool = True) -> None:
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b""
         headers = {k: v for k, v in self.headers.items() if k.lower() not in {"host", "content-length", "connection"}}
         want_sse = False
+        early_sse = False
         out_body = body
         if coerce_stream and self.command == "POST" and "/v1/chat/completions" in self.path and body:
             try:
@@ -799,6 +856,11 @@ class Handler(BaseHTTPRequestHandler):
                 want_sse = True
                 headers["Content-Type"] = "application/json"
                 headers.pop("Accept", None)
+        # Open the SSE stream first so Qwen sees a first byte before the 10-20s CFP wait.
+        if want_sse and self.command != "HEAD":
+            if not self._open_sse():
+                return
+            early_sse = True
         req = Request(
             UPSTREAM + self.path,
             data=out_body if self.command not in {"GET", "HEAD"} else None,
@@ -815,12 +877,31 @@ class Handler(BaseHTTPRequestHandler):
             status = e.code
             resp_headers = {k.lower(): v for k, v in (e.headers.items() if e.headers else [])}
         except URLError:
+            if early_sse:
+                err = sse_pack({"error": {"message": "upstream unreachable", "type": "proxy_error"}}) + b"data: [DONE]\n\n"
+                self._finish_sse(err, "upstream_unreachable")
+                return
             msg = json.dumps({"error": {"message": "upstream unreachable", "type": "proxy_error"}}).encode()
             self.send_response(502)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(msg)))
             self.end_headers()
-            self.wfile.write(msg)
+            _safe_write(self, msg)
+            return
+        if early_sse:
+            sse_body = None
+            if status == 200:
+                try:
+                    up = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    up = None
+                if isinstance(up, dict) and not (up.get("error") and not up.get("choices")):
+                    sse_body = json_to_sse(up)
+            if sse_body is None:
+                err = sse_pack({"error": {"message": "upstream status %s" % status, "type": "proxy_error"}}) + b"data: [DONE]\n\n"
+                self._finish_sse(err, "upstream_%s" % status)
+                return
+            self._finish_sse(sse_body, "ok")
             return
         skip = {"transfer-encoding", "connection", "content-length", "content-encoding"}
         if want_sse and status == 200:
@@ -841,10 +922,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         if self.command != "HEAD":
-            try:
-                self.wfile.write(raw)
-                self.wfile.flush()
-            except BrokenPipeError:
+            if not _safe_write(self, raw):
                 sys.stderr.write("proxy client_closed after %s %s (sse=%s lift_len=%s)\n" % (
                     self.command, self.path, want_sse, len(raw)))
 
@@ -974,6 +1052,13 @@ def _selftest() -> int:
     assert "run cargo test" in blob
     assert "REQUIRED NEXT ACTION" in blob
     assert info["out_chars"] <= 5500
+    # chunked SSE framing used for early headers
+    framed = _http_chunk(b"hello")
+    assert framed.startswith(b"5\r\nhello\r\n"), framed
+    open_bytes = _sse_open_bytes()
+    assert open_bytes.startswith(b": connected\n\n"), open_bytes
+    assert b"chatcmpl-open" in open_bytes
+    assert b"data: [DONE]" not in open_bytes
     print("selftest_ok", "out_chars", info["out_chars"])
     return 0
 
