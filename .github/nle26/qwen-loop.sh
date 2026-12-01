@@ -97,7 +97,7 @@ while true; do
     "$QWEN_BIN" \
       --auth-type openai \
       --openai-base-url "http://127.0.0.1:20128/v1" \
-      --model auto/best-coding \
+      --model cfp/moonshotai/kimi-k2.6 \
       --approval-mode yolo \
       "${INCLUDE_ARG[@]}" \
       --prompt "$(cat "$ROOT/briefs/NLE-26.md")"
@@ -111,7 +111,7 @@ while true; do
     "$QWEN_BIN" \
       --auth-type openai \
       --openai-base-url "http://127.0.0.1:20128/v1" \
-      --model auto/best-coding \
+      --model cfp/moonshotai/kimi-k2.6 \
       --approval-mode yolo \
       --continue \
       "${INCLUDE_ARG[@]}" \

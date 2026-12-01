@@ -1,0 +1,206 @@
+name: infinitum-mil-aether-nle26-fix-and-resume
+
+# Temporary dispatch-only: reset CFP circuit breakers, pin Qwen Code to the
+# proven free model cfp/moonshotai/kimi-k2.6, confirm a long streamed
+# coding-style probe, then resume the unattended NLE-26 loop.
+# Does not change deploy-yandex.yml, bind, or the Chrome wrapper.
+# Never prints secrets.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fix-and-resume:
+    name: pin free CFP model, reset breakers, resume loop
+    runs-on: [self-hosted, yandex-ru, russia-web]
+    timeout-minutes: 25
+    steps:
+      - name: Checkout NLE-26 scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/nle26
+          sparse-checkout-cone-mode: true
+      - name: Inspect proxy, copy scripts, reset, probe, resume
+        env:
+          SSH_KEY: ${{ secrets.YANDEX_INFINITUM_SSH }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SSH_KEY:-}" ]; then echo "missing required secrets"; exit 1; fi
+          echo "---- russia-web proxy ----"
+          systemctl is-active mil-http-proxy.service 2>/dev/null || echo "mil-http-proxy.service=$(systemctl is-active mil-http-proxy.service 2>/dev/null || echo unknown)"
+          systemctl list-units --all --type=service --no-pager 2>/dev/null | grep -Ei 'proxy|tinyproxy|squid|gost|3proxy' || true
+          ss -ltnp 2>/dev/null | grep 8888 || true
+          # identify process on 8888 without dumping config secrets
+          if command -v fuser >/dev/null; then fuser -v 8888/tcp 2>&1 | head || true; fi
+          ps -eo pid,user,unit,args 2>/dev/null | grep -E '8888|tinyproxy|mil-http' | grep -v grep | head || true
+
+          umask 077
+          KEY=$(mktemp)
+          printf '%s\n' "$SSH_KEY" > "$KEY"
+          chmod 600 "$KEY"
+          cleanup() { rm -f "$KEY"; }
+          trap cleanup EXIT
+          SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=40)
+
+          STAGE=/tmp/nle26-fix-stage
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          cp -a "$GITHUB_WORKSPACE/.github/nle26/." "$STAGE/"
+          chmod 700 "$STAGE"/qwen-*.sh 2>/dev/null || true
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'mkdir -p /tmp/mil-nle26-stage /home/yc-user/aether-build/bin /home/yc-user/.qwen'
+          scp -q "${SSH_OPTS[@]}" "$STAGE/qwen-env.sh" "$STAGE/qwen-loop.sh" "$STAGE/settings.json" yc-user@10.130.0.12:/tmp/mil-nle26-stage/
+
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'bash -s' << 'REMOTE'
+          set -euo pipefail
+          umask 077
+          export PATH="$HOME/.npm-global/bin:$HOME/.local/node/bin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+          ROOT=/home/yc-user/aether-build
+          ts() { date "+%Y-%m-%d %H:%M:%S Europe/Moscow"; }
+          echo "FIX_START $(ts)"
+          # Keep bind and wrapper
+          ss -ltn | grep 20128
+          if ! ss -ltn | grep -q "127.0.0.1:20128"; then echo "ERROR bind not loopback"; exit 21; fi
+          if ss -ltn | grep -E "0.0.0.0:20128|:::20128" | grep -v 127.0.0.1; then echo "ERROR bind exposed"; exit 21; fi
+          WRAP=$(grep "^CLOUDFLARE_PLAYGROUND_CHROME_PATH=" "$HOME/.omniroute/.env" 2>/dev/null | head -1 | cut -d= -f2- || true)
+          echo "chrome_wrapper=${WRAP:-unset} exists=$([ -n "$WRAP" ] && [ -e "$WRAP" ] && echo yes || echo no)"
+          timeout 5 bash -c "echo >/dev/tcp/10.131.0.24/8888" 2>/dev/null && echo "proxy_tcp=ok" || echo "proxy_tcp=FAILED"
+
+          # Install updated Qwen config (no secrets in these files)
+          cp -a /tmp/mil-nle26-stage/qwen-env.sh "$ROOT/bin/qwen-env.sh"
+          cp -a /tmp/mil-nle26-stage/qwen-loop.sh "$ROOT/bin/qwen-loop.sh"
+          chmod 700 "$ROOT/bin/qwen-env.sh" "$ROOT/bin/qwen-loop.sh"
+          if [ -f "$HOME/.qwen/settings.json" ]; then
+            cp -a "$HOME/.qwen/settings.json" "$HOME/.qwen/settings.json.bak-pin-$(date +%Y%m%d%H%M%S)"
+          fi
+          cp -a /tmp/mil-nle26-stage/settings.json "$HOME/.qwen/settings.json"
+          chmod 600 "$HOME/.qwen/settings.json"
+          python3 -c "import json; s=json.load(open('$HOME/.qwen/settings.json')); print('settings_model='+s['model']['name']); assert 'apiKey' not in str(s).lower() or 'envKey' in str(s)"
+
+          echo "---- resilience before reset ----"
+          omniroute resilience breakers --provider cloudflare-playground --json 2>/dev/null | python3 -c "import sys,json,re; t=sys.stdin.read(); t=re.sub(r'[Bb]earer [A-Za-z0-9._-]+','Bearer ***',t); print(t[:4000])" || omniroute resilience breakers --provider cloudflare-playground 2>&1 | head -80
+          omniroute resilience cooldowns --provider cloudflare-playground 2>&1 | head -40 || true
+          echo "---- resilience reset ----"
+          omniroute resilience reset --provider cloudflare-playground --all-cooldowns --yes 2>&1 | head -40
+          omniroute resilience breakers --provider cloudflare-playground 2>&1 | head -40 || true
+
+          # shellcheck disable=SC1091
+          source "$ROOT/bin/qwen-env.sh"
+          echo "OPENAI_MODEL=$OPENAI_MODEL OPENAI_BASE_URL=$OPENAI_BASE_URL"
+          python3 - << 'PY'
+          import json, os, time, urllib.request, urllib.error, re, sys
+          key=os.environ.get("OMNIROUTE_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
+          os.environ.pop("OMNIROUTE_API_KEY", None)
+          # keep OPENAI_API_KEY in env for qwen later; do not print
+          if not key:
+              print("ERROR empty key"); sys.exit(24)
+          body={
+            "model": "cfp/moonshotai/kimi-k2.6",
+            "messages":[{"role":"user","content":
+              "Write a complete Rust function rust_clamp(x: i32, lo: i32, hi: i32) -> i32 "
+              "with a one-line docstring and three #[test] unit tests in the same module. "
+              "Return only Rust source. Do not refuse."}],
+            "max_tokens": 800,
+            "stream": True,
+            "temperature": 0.2,
+            "stream_options": {"include_usage": True},
+            "tools": [{
+              "type":"function",
+              "function":{"name":"read_file","description":"Read a text file",
+                "parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}
+            }],
+            "tool_choice":"auto",
+          }
+          req=urllib.request.Request(
+            "http://127.0.0.1:20128/v1/chat/completions",
+            data=json.dumps(body).encode(),
+            headers={"Authorization":f"Bearer {key}","Content-Type":"application/json","Accept":"text/event-stream"},
+            method="POST",
+          )
+          t0=time.time()
+          try:
+              resp=urllib.request.urlopen(req, timeout=180)
+              raw=resp.read().decode("utf-8","replace")
+              http=resp.status
+              hdrs={k.lower():v for k,v in resp.headers.items()}
+          except urllib.error.HTTPError as e:
+              raw=(e.read() or b"").decode("utf-8","replace")
+              http=e.code
+              hdrs={k.lower():v for k,v in (e.headers.items() if e.headers else [])}
+          elapsed=round(time.time()-t0,2)
+          useful=0; pings=0; done=False; texts=[]; model=None; errors=[]
+          for block in raw.split("\n\n"):
+              block=block.strip("\n")
+              if not block: continue
+              if all(line.startswith(":") or not line.strip() for line in block.splitlines()):
+                  pings+=1; continue
+              data="\n".join(ln[5:].lstrip() for ln in block.splitlines() if ln.startswith("data:"))
+              if not data: continue
+              useful+=1
+              if data.strip()=="[DONE]":
+                  done=True; continue
+              try:
+                  obj=json.loads(data)
+              except Exception:
+                  continue
+              model=obj.get("model") or model
+              if obj.get("error"): errors.append(obj["error"])
+              try:
+                  d=obj["choices"][0].get("delta") or {}
+                  texts.append(d.get("content") or "")
+              except Exception:
+                  pass
+          text="".join(texts)
+          snippet=" ".join(text.split())[:240]
+          interesting={k:hdrs[k] for k in hdrs if k.startswith("x-omniroute-") or k in ("content-type",)}
+          out={
+            "name":"confirm_long_stream_tools_kimi",
+            "http_status":http,
+            "elapsed_s":elapsed,
+            "model":model or interesting.get("x-omniroute-model"),
+            "sse_useful":useful,
+            "sse_pings":pings,
+            "sse_done":done,
+            "text_len":len(text),
+            "snippet":snippet,
+            "errors":errors[:2],
+            "headers":interesting,
+          }
+          print("CONFIRM "+json.dumps(out, ensure_ascii=False)[:2500])
+          if http!=200 or len(text)<40 or not done:
+              print("CONFIRM_FAILED")
+              sys.exit(25)
+          print("CONFIRM_OK")
+          PY
+
+          # Resume the loop (it was stopped for probes)
+          systemctl --user daemon-reload
+          systemctl --user reset-failed aether-qwen-code.service 2>/dev/null || true
+          systemctl --user restart aether-qwen-code.service
+          sleep 3
+          systemctl --user is-active aether-qwen-code.service
+          echo "SERVICE_STARTED=$(systemctl --user is-active aether-qwen-code.service)"
+          echo "---- wait 75s for first turn evidence ----"
+          sleep 75
+          echo "---- service ----"
+          systemctl --user status aether-qwen-code.service --no-pager -l | head -20
+          pgrep -af "qwen-loop|qwen " | sed -E "s/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g" | cut -c1-300 || true
+          echo "---- qwen-loop.log tail ----"
+          if [ -f "$ROOT/logs/qwen-loop.log" ]; then
+            wc -c "$ROOT/logs/qwen-loop.log"
+            sed -E "s/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g; s/(OMNIROUTE_API_KEY|OPENAI_API_KEY|apiKey)[=:][^[:space:]]+/\1=***REDACTED***/g" "$ROOT/logs/qwen-loop.log" | tail -n 80
+          fi
+          echo "---- STATUS.md ----"
+          if [ -f "$ROOT/state/STATUS.md" ]; then wc -l "$ROOT/state/STATUS.md"; cat "$ROOT/state/STATUS.md"; else echo "STATUS.md not yet written"; fi
+          echo "---- git ----"
+          git -C "$ROOT/aether" branch --show-current
+          git -C "$ROOT/aether" status -sb
+          git -C "$ROOT/aether" log --oneline -3
+          awk "/MemTotal:|MemAvailable:|SwapFree:/ {print}" /proc/meminfo
+          df -hT /
+          ss -ltn | grep 20128 || true
+          echo "FIX_DONE $(ts)"
+          REMOTE
+          echo "FIX_JOB_DONE"

@@ -17,15 +17,25 @@
   "modelProviders": {
     "openai": [
       {
-        "id": "auto/best-coding",
-        "name": "OmniRoute auto/best-coding",
+        "id": "cfp/moonshotai/kimi-k2.6",
+        "name": "OmniRoute CFP Kimi K2.6 (free)",
         "baseUrl": "http://127.0.0.1:20128/v1",
         "envKey": "OMNIROUTE_API_KEY",
-        "wireApi": "chat-completions"
+        "wireApi": "chat-completions",
+        "generationConfig": {
+          "timeout": 300000,
+          "streamIdleTimeoutMs": 300000,
+          "maxRetries": 1
+        }
       }
     ]
   },
   "model": {
-    "name": "auto/best-coding"
+    "name": "cfp/moonshotai/kimi-k2.6",
+    "generationConfig": {
+      "timeout": 300000,
+      "streamIdleTimeoutMs": 300000,
+      "maxRetries": 1
+    }
   }
 }
