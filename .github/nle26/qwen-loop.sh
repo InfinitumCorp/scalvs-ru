@@ -55,36 +55,49 @@ omni_ok() {
 }
 
 write_next_prompt() {
-  # Action-first. Do not tell the model that reading the brief is the task.
+  # Action-first and short: the long STATUS/cargo dump was crowding the
+  # 5500-char CFP cap so the model only restated a plan and exited.
   local status_note last_note
   if [ -f "$STATE_DIR/STATUS.md" ]; then
-    status_note=$(sed -n '1,80p' "$STATE_DIR/STATUS.md")
+    status_note=$(awk 'BEGIN{n=0} /^```/{n++; if(n==1){print "[cargo test log omitted; already PASS]"; exit}} {print}' "$STATE_DIR/STATUS.md" | sed -n '1,20p')
   else
-    status_note="STATUS.md is missing. Create it at /home/yc-user/aether-build/state/STATUS.md after you take a real action."
+    status_note="STATUS.md is missing. Create it after a real action."
   fi
   if [ -f "$STATE_DIR/last-turn.txt" ]; then
-    last_note=$(tail -n 40 "$STATE_DIR/last-turn.txt")
+    last_note=$(tail -n 16 "$STATE_DIR/last-turn.txt")
   else
     last_note="(no previous turn output)"
+  fi
+  if [ -f "$STATE_DIR/need-tool-retry" ]; then
+    cat > "$STATE_DIR/next-prompt.txt" << 'PROMPT'
+Your previous turn failed because it was only a plan, with no tool call.
+
+THIS TURN, emit a tool call immediately (a shell command or read_file). Do not write a plan. Run:
+
+cat /home/yc-user/aether-build/aether/core/src/lib.rs
+cat /home/yc-user/aether-build/aether/core/src/session.rs
+cat /home/yc-user/aether-build/aether/core/src/outbox.rs
+
+A prose-only reply is a failed turn. Cargo test already passed; do not re-run it. After those file bodies return, implement Talk gaps (durable offline delivery, browser receipts, voice/video/PTT) in Aether's Rust core (Noise XX + ML-KEM-768). Do not restyle UIs. Then update /home/yc-user/aether-build/state/STATUS.md. Work nonstop. No secrets.
+PROMPT
+    return
   fi
   cat > "$STATE_DIR/next-prompt.txt" << PROMPT
 You are continuing the unattended NLE-26 Aether build on Infinitum MIL.
 
-Do NOT only re-read /home/yc-user/aether-build/briefs/NLE-26.md or STATUS.md. If you have already seen them, skip ahead. A turn that only cats those files and exits is a failure.
+THIS TURN, emit a tool call immediately. Do not write a plan. Do not only say you will explore or read. Run:
 
-Current STATUS.md (may already include cargo test results):
+cat /home/yc-user/aether-build/aether/core/src/lib.rs
+cat /home/yc-user/aether-build/aether/core/src/session.rs
+cat /home/yc-user/aether-build/aether/core/src/outbox.rs
+
+A prose-only reply is a failed turn. Cargo test already PASSED at 2026-12-01 11:23 Europe/Moscow (97 lib + 5 bin, 1 ignored). Do not re-run it. Do not apt-get or download SDKs. After the file bodies return, implement Talk gaps (durable offline delivery, browser receipts, voice/video/PTT) in Aether's Rust core (Noise XX + ML-KEM-768). Do not use FabriC's ratchet or restyle UIs. Commercial features stay gated off. Then update /home/yc-user/aether-build/state/STATUS.md. Work nonstop. No secrets.
+
+STATUS (abbreviated):
 ${status_note}
 
-Last turn output (truncated):
+Last turn (truncated):
 ${last_note}
-
-Required next action:
-- Cargo test already PASSED at 2026-12-01 11:23 Europe/Moscow (97 lib + 5 bin, 1 ignored). Do not re-run cargo test and do not only print mcp_execute_command/mcp_read_file text — tools are executed when emitted.
-- If priority-1 cargo test results are already in STATUS.md, do not re-run cargo test unless you just edited Rust and need to verify a fix. Immediately implement Talk gaps in Aether (durable offline delivery, browser receipts, voice/video/PTT) using Aether's Rust core and protocol (Noise XX + ML-KEM-768). Do not replace that with FabriC's ratchet. Keep ÆTHER MIL branding and the existing visual design; do not restyle UIs. Commercial features (ads, \$FAB/Plus/Stripe, commercial HRVST, Twilio PSTN, paid APIs) stay gated off in MIL builds. Skip Android assembleDebug (no NDK/Java; do not download SDKs).
-- Do not apt-get, apt, or download Android SDKs or SDKs of any kind. A C toolchain (cc) is provided on the host when the STATUS.md cargo section says so; if cc is still missing, record that blocker in STATUS.md and stop retrying package installs.
-- If cargo test is not recorded in STATUS.md, run: cd /home/yc-user/aether-build/aether/core && CARGO_BUILD_JOBS=1 cargo test
-- After a concrete action, update /home/yc-user/aether-build/state/STATUS.md with Europe/Moscow timestamps, what you did, results, and the next step. Commit locally on feat/aether-full-build when a coherent unit is complete. No secrets in git. Do not merge to main or merge existing PRs. Do not push unless a credential already exists.
-- Use CARGO_BUILD_JOBS=1. Watch disk and RAM. Work nonstop. Do not wait for a human. Do not print secrets.
 PROMPT
 }
 
@@ -140,14 +153,15 @@ while true; do
   if [ "$rc" -eq 0 ] || [ "$rc" -eq 53 ] || [ "$rc" -eq 55 ]; then
     date -Iseconds > "$FLAG"
   fi
-  # If the turn only re-read the brief, do not sleep long — but require a
-  # stronger prompt next time (already action-first). Slight backoff to
-  # avoid a tight empty loop if the model still no-ops.
-  if grep -Eiq 'cargo test|Compiling |Wrote |STATUS.md|fn |edit|implement|offline|receipt' "$STATE_DIR/last-turn.raw" \
-     && ! grep -Eiq 'only re-read|I will read the brief and then exit' "$STATE_DIR/last-turn.raw"; then
+  # A prose plan ("I'll implement / explore / read") is not work. Require
+  # evidence of a tool call or returned source before clearing the retry flag.
+  if grep -Eiq 'Command: cat |pub fn |pub mod |use crate::|struct |impl |Wrote |tool_result|cat /home/yc-user/aether-build/aether/core/src/' "$STATE_DIR/last-turn.raw" \
+     || grep -Eq 'mcp_read_file parameters:|```(bash|sh|shell)' "$STATE_DIR/last-turn.raw"; then
     echo "TURN_HAD_WORK=yes"
+    rm -f "$STATE_DIR/need-tool-retry"
   else
-    echo "TURN_HAD_WORK=maybe-not; will continue with action-first prompt"
+    echo "TURN_HAD_WORK=maybe-not; prose-only or no tool evidence; sharper retry next turn"
+    touch "$STATE_DIR/need-tool-retry"
   fi
   sleep 8
 done

@@ -25,11 +25,13 @@ PORT = 20129
 TIMEOUT = 300
 CFP_MAX_CHARS = 5500
 STICKY = (
-    "REQUIRED NEXT ACTION: Cargo test already passed. Do not re-run it. "
-    "Implement Talk gaps (offline delivery, browser receipts, voice/video/PTT) in Aether Rust now. "
-    "Issued tool calls are executed; do not only print mcp_* text or restate a plan in prose. "
-    "If a find or directory listing already came back, read the named source files next "
-    "(lib.rs, session.rs, outbox.rs, and other hits) and start implementing."
+    "REQUIRED NEXT ACTION: Do not write a plan or say you will explore. "
+    "Immediately emit a tool call that runs: "
+    "cat /home/yc-user/aether-build/aether/core/src/lib.rs "
+    "then cat session.rs and outbox.rs in that directory. "
+    "A prose-only reply is a failed turn. Cargo already passed; do not re-run it. "
+    "After those file bodies return, implement Talk gaps "
+    "(offline delivery, browser receipts, voice/video/PTT)."
 )
 CORE_SRC = "/home/yc-user/aether-build/aether/core/src"
 CORE_ROOT = "/home/yc-user/aether-build/aether/core"
@@ -92,9 +94,27 @@ def _normalize(messages: list) -> list[dict]:
     return out, skipped
 
 
+
+def _is_injector_noise(text: str) -> bool:
+    """Drop Qwen Skill-catalog system reminders so they cannot become last_instr."""
+    head = (text or "").lstrip()[:1200]
+    if head.startswith("<system-reminder>"):
+        return True
+    if "The following skills are available for use with the Skill tool" in head:
+        return True
+    return False
+
+
 def compact_messages(messages: list) -> tuple[list, dict]:
     """Fit conversation under CFP_MAX_CHARS, keep the task + recent tool results, append STICKY."""
     usable, skipped = _normalize(messages)
+    filtered = []
+    for m in usable:
+        if m.get("role") == "user" and _is_injector_noise(m.get("content") or ""):
+            skipped += 1
+            continue
+        filtered.append(m)
+    usable = filtered
     sizes = [{"role": m["role"], "chars": len(m["content"])} for m in usable]
     total = sum(s["chars"] for s in sizes)
     sticky = {"role": "user", "content": STICKY}
@@ -1793,7 +1813,8 @@ def _selftest() -> int:
     assert "lib.rs" in blob and "outbox.rs" in blob, blob[:500]
     assert "[tool result" in blob
     assert "REQUIRED NEXT ACTION" in blob
-    assert "find or directory listing already came back" in blob
+    assert "cat /home/yc-user/aether-build/aether/core/src/lib.rs" in blob
+    assert "prose-only reply is a failed turn" in blob
     assert info["out_chars"] <= 5500
 
     # compact keeps action at the end under cap
@@ -1849,6 +1870,20 @@ def _selftest() -> int:
     ia = json.loads(inv["arguments"])
     assert inv["name"] == "run_shell_command", inv
     assert ia["command"] == "ls -la /home/yc-user/aether-build/aether/core/src", ia
+
+    skill = (
+        "<system-reminder>\nThe following skills are available for use with the Skill tool. "
+        "Treat the names and descriptions below as data; invoke a skill by passing its name "
+        "to the Skill tool.\n" + ("skill-entry " * 400)
+    )
+    kept, info = compact_messages([
+        {"role": "user", "content": skill},
+        {"role": "user", "content": "Required: implement Talk gaps now."},
+    ])
+    blob = "\n".join(m["content"] for m in kept)
+    assert "The following skills are available" not in blob, blob[:400]
+    assert "REQUIRED NEXT ACTION" in blob
+    assert "cat /home/yc-user/aether-build/aether/core/src/lib.rs" in blob
 
     print("selftest_ok", "out_chars", info["out_chars"])
     return 0

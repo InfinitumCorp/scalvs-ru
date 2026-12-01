@@ -34,7 +34,7 @@ chmod 700 "$ROOT/bin/qwen-loop.sh"
 
 # Fresh session so we do not continue the cargo-test mcp_execute_command groove.
 # Official --continue remains for later turns in the new loop script.
-rm -f "$ROOT/state/session-started" "$ROOT/state/first-turn-done" "$ROOT/state/last-turn.txt" "$ROOT/state/last-turn.raw"
+rm -f "$ROOT/state/session-started" "$ROOT/state/first-turn-done" "$ROOT/state/last-turn.txt" "$ROOT/state/last-turn.raw" "$ROOT/state/need-tool-retry"
 
 # Reload proxy first (lifter lives here; bind/OmniRoute/Chrome unchanged), then the loop.
 # If restart fails, try again so we do not leave the loop stopped.
