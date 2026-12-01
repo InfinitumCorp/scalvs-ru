@@ -1,0 +1,151 @@
+name: infinitum-mil-aether-nle26-inspect-reads
+
+# Temporary dispatch-only: inspect whether post-cat-fix turns returned
+# file bodies. Does not restart services. Does not change deploy-yandex.yml.
+# Does not print secrets.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    name: inspect file-read evidence (no restart)
+    runs-on: [self-hosted, yandex-ru, russia-web]
+    timeout-minutes: 10
+    steps:
+      - name: SSH inspect (no secrets)
+        env:
+          SSH_KEY: ${{ secrets.YANDEX_INFINITUM_SSH }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SSH_KEY:-}" ]; then echo "missing required secrets"; exit 1; fi
+          umask 077
+          KEY=$(mktemp)
+          printf '%s\n' "$SSH_KEY" > "$KEY"
+          chmod 600 "$KEY"
+          cleanup() { rm -f "$KEY"; }
+          trap cleanup EXIT
+          SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'bash -s' << 'REMOTE'
+          set +e
+          umask 077
+          export TZ=Europe/Moscow
+          ROOT=/home/yc-user/aether-build
+          ts() { TZ=Europe/Moscow date "+%Y-%m-%d %H:%M:%S Europe/Moscow"; }
+          echo "NLE26_INSPECT $(ts) host=$(hostname)"
+          echo "---- do not restart; services ----"
+          systemctl --user is-active aether-qwen-code.service; echo "LOOP_ACTIVE=$?"
+          systemctl --user is-active cfp-nonstream-proxy.service; echo "PROXY_ACTIVE=$?"
+          systemctl --user status aether-qwen-code.service --no-pager -l 2>&1 | head -20
+          echo "MAIN_PID=$(systemctl --user show -p MainPID --value aether-qwen-code.service)"
+          echo "PROXY_PID=$(systemctl --user show -p MainPID --value cfp-nonstream-proxy.service)"
+          echo "---- resources ----"
+          awk '/MemTotal:|MemAvailable:|SwapTotal:|SwapFree:/ {print}' /proc/meminfo
+          df -hT /
+          ss -ltn | grep -E '20128|20129|:22 ' || true
+          echo "---- git ----"
+          git -C "$ROOT/aether" branch --show-current
+          git -C "$ROOT/aether" rev-parse HEAD
+          git -C "$ROOT/aether" status -sb
+          git -C "$ROOT/aether" log --oneline -3
+          echo "---- STATUS.md ----"
+          if [ -f "$ROOT/state/STATUS.md" ]; then
+            TZ=Europe/Moscow stat -c 'STATUS_MTIME=%y bytes=%s' "$ROOT/state/STATUS.md"
+          else
+            echo "STATUS.md missing"
+          fi
+          echo "---- proxy journal since 14:03 Europe/Moscow (11:03 UTC) ----"
+          journalctl --user -u cfp-nonstream-proxy.service --since "2026-12-01 11:03:00" --no-pager 2>/dev/null \
+            | sed -E 's/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g' \
+            | grep -E 'lifted_tool_calls|tool_result|sse_complete|client_closed|upstream|compact \{' \
+            | tail -n 200
+          echo "---- lifted_tool_calls only ----"
+          journalctl --user -u cfp-nonstream-proxy.service --since "2026-12-01 11:03:00" --no-pager 2>/dev/null \
+            | grep 'lifted_tool_calls' | tail -n 80
+          echo "---- tool_result_short only ----"
+          journalctl --user -u cfp-nonstream-proxy.service --since "2026-12-01 11:03:00" --no-pager 2>/dev/null \
+            | grep 'tool_result_short' | tail -n 80
+          echo "---- qwen session / transcript locations ----"
+          find "$HOME/.qwen" "$ROOT/aether/.qwen" "$ROOT/aether" "$HOME/.local/share" /tmp -maxdepth 4 \
+            \( -iname '*session*' -o -iname '*transcript*' -o -iname '*chat*' -o -iname '*.jsonl' \) \
+            2>/dev/null | head -80
+          echo "---- qwen dir listing ----"
+          ls -la "$HOME/.qwen" 2>/dev/null | head -40
+          find "$HOME/.qwen" -type f 2>/dev/null | head -80
+          echo "---- grep session/logs for source-body evidence ----"
+          # Search likely stores; print matching file paths and a short sanitized preview.
+          python3 - << 'PY'
+          import os, re, pathlib
+          roots = [
+              pathlib.Path("/home/yc-user/.qwen"),
+              pathlib.Path("/home/yc-user/aether-build/aether"),
+              pathlib.Path("/home/yc-user/aether-build/logs"),
+              pathlib.Path("/tmp"),
+          ]
+          needles = [
+              r"Command: cat ",
+              r"can't read path=",
+              r"pub fn ",
+              r"pub mod ",
+              r"pub struct ",
+              r"use crate::",
+              r"#!\[",
+              r"mod outbox",
+              r"mod session",
+              r"struct Session",
+              r"OfflineQueue",
+              r"sed: can't read",
+          ]
+          cre = re.compile("|".join(needles))
+          skip_dir = {".git", "target", "node_modules", "__pycache__", ".cargo"}
+          shown = 0
+          for root in roots:
+              if not root.exists():
+                  continue
+              for p in root.rglob("*"):
+                  if shown >= 40:
+                      break
+                  if p.is_dir():
+                      if p.name in skip_dir:
+                          # prune by not walking? rglob still walks; skip files under these
+                          continue
+                      continue
+                  if any(part in skip_dir for part in p.parts):
+                      continue
+                  if p.stat().st_size > 20_000_000:
+                      continue
+                  if p.suffix.lower() in {".rs", ".so", ".rlib", ".exe", ".png", ".jpg", ".lock"}:
+                      # skip rust sources themselves (we want tool-result copies)
+                      if p.suffix.lower() == ".rs" and "aether/core" in str(p):
+                          continue
+                  try:
+                      data = p.read_text(errors="ignore")
+                  except Exception:
+                      continue
+                  m = cre.search(data)
+                  if not m:
+                      continue
+                  # Only report if this looks like a session/log, not the live source tree
+                  if p.suffix == ".rs":
+                      continue
+                  start = max(0, m.start() - 80)
+                  prev = data[start:m.start()+200].replace("\n", "\\n")
+                  prev = re.sub(r"[Bb]earer [A-Za-z0-9._-]+", "Bearer ***", prev)
+                  print(f"HIT {p} bytes={p.stat().st_size} mtime={p.stat().st_mtime:.0f} preview={prev[:240]}")
+                  shown += 1
+          print(f"HIT_COUNT={shown}")
+          PY
+          echo "---- recent loop log after 14:03 ----"
+          if [ -f "$ROOT/logs/qwen-loop.log" ]; then
+            wc -c "$ROOT/logs/qwen-loop.log"
+            TZ=Europe/Moscow stat -c 'LOOP_MTIME=%y bytes=%s' "$ROOT/logs/qwen-loop.log"
+            # print turns starting 14:03
+            awk 'BEGIN{p=0} /QWEN_TURN=.*14:0[3-9]|QWEN_TURN=.*1[5-9]:/{p=1} p{print}' "$ROOT/logs/qwen-loop.log" \
+              | sed -E 's/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g' \
+              | tail -n 250
+          fi
+          echo "NLE26_INSPECT_DONE $(ts)"
+          REMOTE
+          echo "INSPECT_JOB_DONE"
