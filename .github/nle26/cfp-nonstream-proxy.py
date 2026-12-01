@@ -394,6 +394,85 @@ def _canonical_tool(name, args):
     return {"name": mapped, "arguments": _as_args(mapped_args)}
 
 
+
+def _safe_abs_path(path: str, cwd: str | None = None) -> str | None:
+    pth = (path or "").strip().strip('"').strip("'")
+    if cwd and pth and not pth.startswith("/"):
+        pth = str(cwd).rstrip("/") + "/" + pth.lstrip("./")
+    if re.fullmatch(r"/home/yc-user/aether-build/[A-Za-z0-9_./-]+", pth or ""):
+        return pth
+    return None
+
+
+def _normalize_exec_args(args: dict) -> dict:
+    """Turn {command, args, cwd} / {path} into official read or shell args."""
+    args = dict(args or {})
+    cmd = str(args.get("command") or "").strip()
+    cwd = args.get("cwd") or args.get("directory") or args.get("working_directory")
+    argv = args.get("args") if "args" in args else args.get("argv")
+    if isinstance(argv, str):
+        argv = [argv]
+    if not isinstance(argv, list):
+        argv = []
+    path0 = str(argv[0]) if argv else str(args.get("path") or args.get("file_path") or "")
+    lcmd = cmd.lower()
+    if lcmd in {"read", "cat", "head", "tail", "type"} or (
+        not cmd and path0.endswith((".rs", ".md", ".toml", ".txt"))
+    ):
+        path = _safe_abs_path(path0, cwd)
+        if path:
+            return {"path": path, "file_path": path}
+        return args
+    if lcmd in {"ls", "list", "dir"}:
+        target = _safe_abs_path(path0, None if (path0 or "").startswith("/") else cwd)
+        if not target and cwd:
+            target = _safe_abs_path(str(cwd), None)
+        if target:
+            return {"command": "ls -la %s" % target}
+        return args
+    if cmd and argv:
+        parts = [cmd] + [str(a) for a in argv]
+        shell = " ".join(parts)
+        abs_cwd = _safe_abs_path(str(cwd), None) if cwd else None
+        if abs_cwd:
+            shell = "cd %s && %s" % (abs_cwd, shell)
+        return {"command": shell}
+    return args
+
+
+def _extract_mcp_parameters_prose(text: str) -> tuple[str, list]:
+    """Lift: mcp_read_file tool is used for this.mcp_read_file parameters: {...}"""
+    calls: list[dict] = []
+
+    def repl(m: "re.Match") -> str:
+        name = m.group(1)
+        try:
+            args = json.loads(m.group(2))
+        except Exception:
+            args = {}
+        if not isinstance(args, dict):
+            args = {}
+        args = _normalize_exec_args(args)
+        if args.get("path") or args.get("file_path"):
+            if not str(args.get("command") or "").strip() or str(args.get("command")).lower() in {
+                "read", "cat", "head", "tail", "type",
+            }:
+                name = "mcp_read_file"
+        canon = _canonical_tool(name, args)
+        if canon:
+            calls.append(canon)
+            return ""
+        return m.group(0)
+
+    new = re.sub(
+        r"(?:[A-Za-z0-9_.-]+ tool is used for this\.)?(mcp_[A-Za-z0-9_]+|execute_shell_command|execute_command|read_file|run_shell_command)\s+parameters:\s*(\{.*?\})",
+        repl,
+        text,
+        flags=re.S | re.I,
+    )
+    return new, calls
+
+
 def _extract_mcp_envelopes(text: str) -> tuple[str, list]:
     """Lift inert text envelopes like:
 
@@ -1091,6 +1170,8 @@ def extract_tool_calls(text: str, context: str | None = None) -> tuple[str, list
             break
 
     if not calls:
+        text, calls = _extract_mcp_parameters_prose(text)
+    if not calls:
         text, calls = _extract_mcp_envelopes(text)
     if not calls:
         text, calls = _extract_xml_envelopes(text)
@@ -1729,6 +1810,46 @@ def _selftest() -> int:
     assert open_bytes.startswith(b": connected\n\n"), open_bytes
     assert b"chatcmpl-open" in open_bytes
     assert b"data: [DONE]" not in open_bytes
+    prose_read = (
+        "I will read the key source files to understand the current implementation "
+        "before implementing Talk gaps. mcp_read_file tool is used for this."
+        "mcp_read_file parameters: "
+        '{"path": "/home/yc-user/aether-build/aether/core/src/lib.rs"}'
+    )
+    _rest, calls = extract_tool_calls(prose_read)
+    assert len(calls) == 1, calls
+    inv = _for_qwen_invocation(calls[0])
+    ia = json.loads(inv["arguments"])
+    assert inv["name"] == "run_shell_command", inv
+    assert ia["command"] == "cat /home/yc-user/aether-build/aether/core/src/lib.rs", ia
+
+    prose_exec_read = (
+        "I will read the key source files. mcp_execute_command tool is used for this."
+        "mcp_execute_command parameters: "
+        '{"command": "read", "args": ["/home/yc-user/aether-build/aether/core/src/lib.rs"], '
+        '"cwd": "/home/yc-user/aether-build/aether/core"}'
+    )
+    _rest, calls = extract_tool_calls(prose_exec_read)
+    assert len(calls) == 1, calls
+    inv = _for_qwen_invocation(calls[0])
+    ia = json.loads(inv["arguments"])
+    assert inv["name"] == "run_shell_command", inv
+    assert ia["command"] == "cat /home/yc-user/aether-build/aether/core/src/lib.rs", ia
+    assert "tool is used for this" not in ia["command"], ia
+
+    prose_ls = (
+        "I will list the source directory. mcp_execute_command tool is used for this."
+        "mcp_execute_command parameters: "
+        '{"command": "ls", "args": ["/home/yc-user/aether-build/aether/core/src"], '
+        '"cwd": "/home/yc-user/aether-build/aether/core"}'
+    )
+    _rest, calls = extract_tool_calls(prose_ls)
+    assert len(calls) == 1, calls
+    inv = _for_qwen_invocation(calls[0])
+    ia = json.loads(inv["arguments"])
+    assert inv["name"] == "run_shell_command", inv
+    assert ia["command"] == "ls -la /home/yc-user/aether-build/aether/core/src", ia
+
     print("selftest_ok", "out_chars", info["out_chars"])
     return 0
 
