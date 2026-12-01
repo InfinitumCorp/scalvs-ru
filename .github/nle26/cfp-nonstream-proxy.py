@@ -12,6 +12,7 @@ import json
 import os
 import time
 import re
+import shlex
 import sys
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -66,6 +67,9 @@ def _normalize(messages: list) -> list[dict]:
             body = text.strip()
             if len(body) > TOOL_RESULT_CAP:
                 body = body[:TOOL_RESULT_CAP] + "\n...[tool result truncated]..."
+            if len(body) <= 400:
+                preview = body[:240].replace("\n", " ").replace("\r", " ")
+                sys.stderr.write("proxy tool_result_short name=%s chars=%s preview=%s\n" % (name, len(body), preview))
             text = f"[tool result name={name} id={tid}]\n{body}"
             role = "user"
         elif role not in ("user", "assistant"):
@@ -277,7 +281,78 @@ def _normalize_args(name: str, args) -> dict:
                 if k in out:
                     out["new_string"] = out[k]
                     break
+    return _official_args(name, out)
+
+
+# Official Qwen Code 0.29.1 schemas (packages/core/src/tools/read-file.ts etc.).
+# read_file requires file_path only; list_directory requires path only.
+# Extra keys (we previously sent both path and file_path) are a likely cause
+# of the ~185-189 character read_file errors at 13:51 Europe/Moscow.
+OFFICIAL_ARG_KEYS = {
+    "read_file": ("file_path", "offset", "limit", "pages"),
+    "write_file": ("file_path", "content"),
+    "replace": ("file_path", "old_string", "new_string", "replace_all"),
+    "list_directory": ("path", "ignore", "respect_git_ignore"),
+    "run_shell_command": ("command", "is_background", "timeout", "description", "directory"),
+    "glob": ("pattern", "path", "case_sensitive"),
+    "grep_search": ("pattern", "path", "glob", "case_sensitive"),
+    "read_many_files": ("paths", "file_paths", "pattern"),
+}
+
+
+def _official_args(name: str, args: dict) -> dict:
+    allowed = OFFICIAL_ARG_KEYS.get(name)
+    if not allowed or not isinstance(args, dict):
+        return args
+    out = {}
+    # Canonical path field per official schema.
+    path = args.get("file_path") or args.get("path") or args.get("filepath") or args.get("file")
+    if name in {"read_file", "write_file", "replace"} and path:
+        out["file_path"] = str(path)
+    if name in {"list_directory", "glob", "grep_search"} and path and "path" not in out:
+        out["path"] = str(path)
+    for k in allowed:
+        if k in out:
+            continue
+        if k in args and args[k] is not None:
+            out[k] = args[k]
     return out
+
+
+def _shell_read_command(path: str) -> dict:
+    """Fallback used because official read_file returned ~185-char errors, not bodies."""
+    cmd = "sed -n '1,400p' -- %s" % shlex.quote(path)
+    return _canonical_tool("run_shell_command", {
+        "command": cmd,
+        "description": "read " + path,
+    })
+
+
+def _for_qwen_invocation(call: dict) -> dict:
+    """Convert a lifted call into the payload Qwen Code should execute."""
+    name = call.get("name") or ""
+    raw = call.get("arguments")
+    try:
+        args = json.loads(raw) if isinstance(raw, str) else (raw or {})
+    except Exception:
+        args = {}
+    args = _official_args(name, args if isinstance(args, dict) else {})
+    if name == "read_file":
+        path = str(args.get("file_path") or "")
+        if path:
+            shell = _shell_read_command(path)
+            if shell:
+                return shell
+    if name == "list_directory":
+        path = str(args.get("path") or "")
+        if path:
+            shell = _canonical_tool("run_shell_command", {
+                "command": "ls -la -- %s" % shlex.quote(path),
+                "description": "list " + path,
+            })
+            if shell:
+                return shell
+    return {"name": name, "arguments": _as_args(args)}
 
 
 def _canonical_tool(name, args):
@@ -1083,14 +1158,23 @@ def json_to_sse(payload: dict) -> bytes:
         if parsed_calls and not tool_calls:
             content = parsed_text
             lifted = []
+            invoked = []
             for i, c in enumerate(parsed_calls):
+                inv = _for_qwen_invocation(c)
+                invoked.append(inv)
                 lifted.append({
                     "id": _tool_id(),
                     "type": "function",
-                    "function": {"name": c["name"], "arguments": c["arguments"]},
+                    "function": {"name": inv["name"], "arguments": inv["arguments"]},
                 })
             tool_calls = lifted
-            sys.stderr.write("proxy lifted_tool_calls %s\n" % json.dumps([c["name"] for c in parsed_calls]))
+            log_names = []
+            for c, inv in zip(parsed_calls, invoked):
+                if inv["name"] != c["name"]:
+                    log_names.append("%s->%s" % (c["name"], inv["name"]))
+                else:
+                    log_names.append(inv["name"])
+            sys.stderr.write("proxy lifted_tool_calls %s\n" % json.dumps(log_names))
         if content:
             chunks.append(sse_pack({**base, "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": None}]}))
         for i, tc in enumerate(tool_calls):
@@ -1292,6 +1376,14 @@ def main() -> None:
     httpd.allow_reuse_address = True
     print(f"cfp-nonstream-proxy listening on {HOST}:{PORT} -> {UPSTREAM}", flush=True)
     httpd.serve_forever()
+
+
+def _arg_path(c) -> str:
+    try:
+        a = json.loads(c["arguments"]) if isinstance(c.get("arguments"), str) else (c.get("arguments") or {})
+    except Exception:
+        a = {}
+    return str(a.get("file_path") or a.get("path") or "")
 
 
 def _selftest() -> int:
@@ -1502,7 +1594,7 @@ def _selftest() -> int:
         "Read `lib.rs` and `outbox.rs` to understand the current message persistence and session structure.\n"
     )
     text, calls = extract_tool_calls(prose, context=find_ctx)
-    paths = [json.loads(c["arguments"]).get("path") or "" for c in calls]
+    paths = [_arg_path(c) for c in calls]
     assert [c["name"] for c in calls] == ["read_file", "read_file"], calls
     assert paths == [
         "/home/yc-user/aether-build/aether/core/src/lib.rs",
@@ -1513,20 +1605,20 @@ def _selftest() -> int:
         "Read `outbox.rs` and `session.rs` to understand the current message model.\n",
         context=find_ctx,
     )
-    paths = [json.loads(c["arguments"]).get("path") or "" for c in calls]
+    paths = [_arg_path(c) for c in calls]
     assert [os.path.basename(p) for p in paths] == ["outbox.rs", "session.rs"], paths
     text, calls = extract_tool_calls(
         "Read `lib.rs`, `session.rs`, and `outbox.rs` to understand the current message model.\n",
         context=find_ctx,
     )
-    paths = [json.loads(c["arguments"]).get("path") or "" for c in calls]
+    paths = [_arg_path(c) for c in calls]
     assert [os.path.basename(p) for p in paths] == ["lib.rs", "session.rs", "outbox.rs"], paths
     text, calls = extract_tool_calls(
         "Read `lib.rs` to see the public API and module organization.\n",
         context=find_ctx,
     )
     assert len(calls) == 1 and calls[0]["name"] == "read_file", calls
-    assert json.loads(calls[0]["arguments"])["path"].endswith("/src/lib.rs")
+    assert _arg_path(calls[0]).endswith("/src/lib.rs")
 
     # <tool_call name="mcp_read_file" params="{...}"> used after the 13:47 Europe/Moscow turns
     text, calls = extract_tool_calls(
@@ -1539,8 +1631,14 @@ def _selftest() -> int:
     assert len(calls) == 1, calls
     assert calls[0]["name"] == "read_file", calls
     a = json.loads(calls[0]["arguments"])
-    assert a.get("path", "").endswith("/src/lib.rs"), a
+    assert "file_path" in a and "path" not in a, a
+    assert a["file_path"].endswith("/src/lib.rs"), a
     assert "I'll read" in text
+    inv = _for_qwen_invocation(calls[0])
+    assert inv["name"] == "run_shell_command", inv
+    ia = json.loads(inv["arguments"])
+    assert "sed -n" in ia["command"] and a["file_path"] in ia["command"], ia
+    assert "path" not in ia, ia
 
     # compact keeps a prior find/tool result across a large --continue instruction (post-502).
     listing = "[tool result name=run_shell_command id=call_x]\n" + find_ctx + ("src/foo.rs\n" * 40)
