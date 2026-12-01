@@ -14,25 +14,19 @@ jobs:
     runs-on: [self-hosted, yandex-ru, russia-web]
     timeout-minutes: 5
     steps:
-      - name: Local identity
-        run: |
-          set -euo pipefail
-          echo "user=$(whoami) host=$(hostname) pwd=$PWD"
-          ip -4 -brief addr || true
-          echo "ssh dir (names only):"
-          ls -la ~/.ssh 2>/dev/null | awk '{print $1,$5,$9}' || true
-          echo "yc-user ssh (names only):"
-          sudo -n ls -la /home/yc-user/.ssh 2>/dev/null | awk '{print $1,$5,$9}' || echo "no sudo or no dir"
-
       - name: SSH to infinitum-mil
+        env:
+          SSH_KEY: ${{ secrets.YANDEX_INFINITUM_SSH }}
         run: |
           set -euo pipefail
-          try() {
-            echo "TRY $*"
-            ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 "$@" 'echo CONNECTED; hostname; ip -4 -brief addr'
-          }
-          try yc-user@10.130.0.12 || \
-          try -i "$HOME/.ssh/id_ed25519" yc-user@10.130.0.12 || \
-          try -i "$HOME/.ssh/id_rsa" yc-user@10.130.0.12 || \
-          sudo -n -u yc-user ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 yc-user@10.130.0.12 'echo CONNECTED_AS_YC; hostname' || \
-          { echo "ALL SSH ATTEMPTS FAILED"; exit 1; }
+          if [ -z "${SSH_KEY:-}" ]; then
+            echo "missing SSH_KEY secret"
+            exit 1
+          fi
+          umask 077
+          KEY=$(mktemp)
+          printf '%s\n' "$SSH_KEY" > "$KEY"
+          chmod 600 "$KEY"
+          cleanup() { rm -f "$KEY"; }
+          trap cleanup EXIT
+          ssh -i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 yc-user@10.130.0.12 'echo CONNECTED; hostname; uname -a; ip -4 -brief addr; whoami; lsb_release -ds || true'
