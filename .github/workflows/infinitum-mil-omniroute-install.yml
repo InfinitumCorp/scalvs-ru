@@ -34,9 +34,7 @@ jobs:
           SSH=(ssh -i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 yc-user@10.130.0.12)
 
           echo "Copying initial management password (not logged)."
-          "${SSH[@]}" "umask 077; mkdir -p ~/.infinitum-secrets; chmod 700 ~/.infinitum-secrets; cat > ~/.infinitum-secrets/DASHBOARD_PASSWORD; chmod 600 ~/.infinitum-secrets/DASHBOARD_PASSWORD" <<EOF
-          ${INITIAL_PASSWORD}
-          EOF
+          printf '%s\n' "$INITIAL_PASSWORD" | "${SSH[@]}" "umask 077; mkdir -p ~/.infinitum-secrets; chmod 700 ~/.infinitum-secrets; cat > ~/.infinitum-secrets/DASHBOARD_PASSWORD; chmod 600 ~/.infinitum-secrets/DASHBOARD_PASSWORD"
 
           "${SSH[@]}" 'bash -s' <<'REMOTE'
           set -euo pipefail
