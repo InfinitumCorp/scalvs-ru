@@ -1,0 +1,42 @@
+name: infinitum-mil-aether-nle26-cfp-followup
+
+# Temporary dispatch-only: no-restart wait for the next backed-off Qwen turn
+# after the CFP probe succeeded. Does not change deploy-yandex.yml.
+# Does not print secrets. Does not restart services or open ports.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  followup:
+    name: wait for post-recovery turn (no restart)
+    runs-on: [self-hosted, yandex-ru, russia-web]
+    timeout-minutes: 20
+    steps:
+      - name: Checkout NLE-26 scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/nle26
+          sparse-checkout-cone-mode: true
+      - name: Wait for next loop turn and report (no secrets)
+        env:
+          SSH_KEY: ${{ secrets.YANDEX_INFINITUM_SSH }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SSH_KEY:-}" ]; then echo "missing required secrets"; exit 1; fi
+          umask 077
+          KEY=$(mktemp)
+          printf '%s\n' "$SSH_KEY" > "$KEY"
+          chmod 600 "$KEY"
+          cleanup() { rm -f "$KEY"; }
+          trap cleanup EXIT
+          SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=40)
+          NLE="$GITHUB_WORKSPACE/.github/nle26"
+          bash -n "$NLE/remote-cfp-followup.sh"
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'mkdir -p /tmp/mil-nle26-stage'
+          scp -q "${SSH_OPTS[@]}" "$NLE/remote-cfp-followup.sh" yc-user@10.130.0.12:/tmp/mil-nle26-stage/remote-cfp-followup.sh
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'bash /tmp/mil-nle26-stage/remote-cfp-followup.sh'
+          echo "CFP_FOLLOWUP_JOB_DONE"
