@@ -320,8 +320,17 @@ def _official_args(name: str, args: dict) -> dict:
 
 
 def _shell_read_command(path: str) -> dict:
-    """Fallback used because official read_file returned ~185-char errors, not bodies."""
-    cmd = "sed -n '1,400p' -- %s" % shlex.quote(path)
+    """Fallback used because official read_file returned short errors, not bodies.
+
+    A first sed -n '1,400p' -- PATH fallback was rewritten by Qwen's shell
+    safety checks to `sed ... -- path=PATH`, and sed then failed with
+    "can't read path=/home/.../lib.rs: No such file or directory" (14:00
+    Europe/Moscow). Plain `cat ABS` matches the `cd ABS && ls -la` form
+    that already returned listings.
+    """
+    if not re.fullmatch(r"/[A-Za-z0-9_./-]+", path or ""):
+        return None
+    cmd = "cat %s" % path
     return _canonical_tool("run_shell_command", {
         "command": cmd,
         "description": "read " + path,
@@ -347,7 +356,7 @@ def _for_qwen_invocation(call: dict) -> dict:
         path = str(args.get("path") or "")
         if path:
             shell = _canonical_tool("run_shell_command", {
-                "command": "ls -la -- %s" % shlex.quote(path),
+                "command": "ls -la %s" % path if re.fullmatch(r"/[A-Za-z0-9_./-]+", path) else "ls -la -- %s" % shlex.quote(path),
                 "description": "list " + path,
             })
             if shell:
@@ -1637,7 +1646,7 @@ def _selftest() -> int:
     inv = _for_qwen_invocation(calls[0])
     assert inv["name"] == "run_shell_command", inv
     ia = json.loads(inv["arguments"])
-    assert "sed -n" in ia["command"] and a["file_path"] in ia["command"], ia
+    assert ia["command"] == "cat " + a["file_path"], ia
     assert "path" not in ia, ia
 
     # compact keeps a prior find/tool result across a large --continue instruction (post-502).
