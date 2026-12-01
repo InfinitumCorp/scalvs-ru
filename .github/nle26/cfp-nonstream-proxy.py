@@ -607,8 +607,8 @@ def _extract_plan_tool_lines(text: str) -> tuple[str, list]:
     calls: list[dict] = []
     spans: list[tuple[int, int]] = []
     for m in re.finditer(
-        r"`(execute_shell_command|run_shell_command|mcp_execute_command|mcp_shell|execute_command)`"
-        r"\s+with\s+`([^`]+)`",
+        r"`?(execute_shell_command|run_shell_command|mcp_execute_command|mcp_shell|execute_command)`?"
+        r"\s*(?:with|:)?\s*`([^`]+)`",
         text,
         re.I,
     ):
@@ -1229,6 +1229,19 @@ def _selftest() -> int:
     assert any("aether/core" in str(x.get("command") or "") and "*.rs" in str(x.get("command") or "") for x in args), args
     assert any(str(x.get("path") or "").rstrip("/") == "/home/yc-user/aether-build" for x in args), args
     assert "I will explore" in text
+
+    # Colon-backtick form used after 12:58 Europe/Moscow:
+    # mcp_execute_command: `cd /path && pwd && ls -la`
+    text, calls = extract_tool_calls(
+        "I'll implement Talk gaps in the Aether Rust core using Noise XX + ML-KEM-768.\n\n"
+        "Starting with absolute path exploration: mcp_execute_command: "
+        "`cd /home/yc-user/aether-build/aether/core && pwd && ls -la`"
+    )
+    assert len(calls) == 1, calls
+    assert calls[0]["name"] == "run_shell_command", calls
+    a = json.loads(calls[0]["arguments"])
+    assert "pwd && ls -la" in a.get("command", ""), a
+    assert "I'll implement" in text
 
     # compact keeps action at the end under cap
     long = "PAD " * 3000 + "\nRequired: run cargo test and implement Talk gaps."
