@@ -168,9 +168,9 @@ jobs:
           /usr/local/bin/omniroute providers list 2>&1 | redact || true
 
           echo "===== adding preferred keyless chat providers ====="
-          # Official noauth chat providers on this 3.8.54 install. Skip CLI bridges,
-          # video providers, ToS-avoid, and anything that needs a local binary.
-          for prov in duckduckgo-web aihorde uncloseai; do
+          # duckduckgo-web and aihorde were already added. Also add Pollinations,
+          # which is catalogued as api-key/free with authType optional / no credential.
+          for prov in duckduckgo-web aihorde pollinations; do
             echo "ADD_START $prov"
             if /usr/local/bin/omniroute providers add "$prov" --no-credential --yes --json >/tmp/or-add-out.json 2>/tmp/or-add-err.txt; then
               echo "ADD_OK $prov"
@@ -184,6 +184,81 @@ jobs:
             echo "--- add stdout $prov ---"
             redact < /tmp/or-add-out.json || true
           done
+          # If the CLI rejected pollinations, try the management API with allowNoCredential.
+          if ! /usr/local/bin/omniroute providers list 2>/dev/null | redact | grep -q pollinations; then
+            echo "ADD_API_FALLBACK pollinations"
+            python3 - <<'PY'
+          import json, urllib.request, urllib.error, pathlib
+          headers={"Accept":"application/json","Content-Type":"application/json"}
+          pw=pathlib.Path.home()/".infinitum-secrets"/"DASHBOARD_PASSWORD"
+          if pw.exists():
+              req=urllib.request.Request("http://127.0.0.1:20128/api/auth/login", data=json.dumps({"password":pw.read_text().strip(),"username":"admin"}).encode(), headers=headers, method="POST")
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      hdrs=dict(resp.headers)
+                      raw=resp.read()
+              except urllib.error.HTTPError as e:
+                  hdrs, raw = dict(e.headers), e.read()
+              setc=hdrs.get("Set-Cookie") or hdrs.get("set-cookie")
+              if setc:
+                  headers["Cookie"]=setc.split(";",1)[0]
+                  print("login_cookie yes")
+              try:
+                  body=json.loads(raw.decode() or "{}")
+              except Exception:
+                  body={}
+              if isinstance(body, dict):
+                  for k in ("token","accessToken","cliToken"):
+                      if isinstance(body.get(k), str):
+                          headers["Authorization"]="Bearer "+body[k]
+                          print("login_token yes")
+                          break
+          payload={"provider":"pollinations","name":"pollinations","allowNoCredential":True}
+          req=urllib.request.Request("http://127.0.0.1:20128/api/providers", data=json.dumps(payload).encode(), headers=headers, method="POST")
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  status, raw=resp.status, resp.read()
+          except urllib.error.HTTPError as e:
+              status, raw=e.code, e.read()
+          print("pollinations_api_http", status)
+          try:
+              data=json.loads(raw.decode() or "{}")
+          except Exception:
+              print("pollinations_api_nonjson", len(raw or b""))
+          else:
+              # never print credentials if present
+              if isinstance(data, dict):
+                  data.pop("apiKey", None)
+                  conn=data.get("connection") if isinstance(data.get("connection"), dict) else data
+                  if isinstance(conn, dict):
+                      conn.pop("apiKey", None)
+                      print("pollinations_api_result", {k: conn.get(k) for k in ("id","provider","name","isActive","testStatus","authType")})
+                  else:
+                      print("pollinations_api_keys", sorted(data.keys())[:20])
+          PY
+          fi
+          # Leave uncloseai disabled if it was added earlier; do not keep a closed beta in the active pool.
+          python3 - <<'PY' || true
+          import json, subprocess, re
+          out=subprocess.check_output(["/usr/local/bin/omniroute","providers","list","--json"], stderr=subprocess.DEVNULL, text=True, errors="replace")
+          # strip log lines
+          start=out.find("{")
+          start2=out.find("[")
+          idx=min([i for i in (start,start2) if i>=0], default=-1)
+          if idx<0:
+              print("list_json_missing")
+              raise SystemExit(0)
+          data=json.loads(out[idx:])
+          rows=data if isinstance(data, list) else data.get("providers") or data.get("data") or data.get("connections") or []
+          for row in rows:
+              if not isinstance(row, dict):
+                  continue
+              prov=(row.get("provider") or row.get("name") or "").lower()
+              cid=row.get("id")
+              if "unclose" in prov and cid:
+                  print("deactivate", prov, cid)
+                  subprocess.run(["/usr/local/bin/omniroute","providers","edit",str(cid),"--inactive","--yes"], check=False)
+          PY
 
           echo "===== configured providers after ====="
           /usr/local/bin/omniroute providers list 2>&1 | redact || true
@@ -337,26 +412,29 @@ jobs:
           except Exception:
               pass
 
-          def is_video(mid):
+          def is_non_chat(mid):
               s=str(mid).lower()
-              return any(x in s for x in ("veo", "seedance", "video", "image", "audio", "whisper", "tts", "embed"))
+              needles=("veo","seedance","video","image","audio","whisper","tts","embed",
+                       "diffusion","sdxl","inpainting","pony","furry","anime","xl (sdxl)",
+                       "photoreal","realistic","pixel art")
+              return any(x in s for x in needles)
 
           candidates=[]
-          # Official free coding / free-best routes first.
           for mid in ("auto/coding:free", "auto/best-coding", "auto/best-free", "auto/coding"):
-              if mid in ids or True:
-                  candidates.append(mid)
-          # Concrete noauth chat models; skip video and Devin CLI bridges.
+              candidates.append(mid)
           for mid in ids:
               s=str(mid).lower()
-              if is_video(mid) or s.startswith("dva/") or "devin" in s:
+              if is_non_chat(mid) or s.startswith("dva/") or "devin" in s or s.startswith("cfp/"):
                   continue
-              if any(s.startswith(p) or p in s for p in (
-                  "ddgw/", "duckduckgo-web/", "duckduckgo/", "horde/", "aihorde/",
-                  "pollinations/", "pol/", "unc/", "uncloseai/", "cfp/"
+              if any(s.startswith(p) for p in (
+                  "pollinations/","pol/","g4fpol/","g4f-pollinations/",
+                  "ddgw/","duckduckgo-web/","duckduckgo/",
+                  "horde/","aihorde/","unc/","uncloseai/"
               )):
                   if mid not in candidates:
                       candidates.append(mid)
+          print("horde_text_candidates", [m for m in ids if str(m).startswith("aihorde/") and not is_non_chat(m)][:30])
+          print("pollinations_candidates", [m for m in ids if str(m).lower().startswith(("pollinations/","pol/","g4fpol/","g4f-pollinations/"))][:30])
 
           def post(model):
               body = {
@@ -423,12 +501,14 @@ jobs:
           # Prefer duckduckgo and horde over unclose/cfp.
           def rank(mid):
               s=str(mid).lower()
-              if s.startswith(("ddgw/","duckduckgo")): return 0
-              if "horde" in s: return 1
-              if "pollination" in s or s.startswith("pol/"): return 2
+              if s.startswith(("pollinations/","pol/","g4fpol/","g4f-pollinations/")): return 0
+              if s.startswith(("horde/","aihorde/")): return 1
+              if s.startswith(("ddgw/","duckduckgo")): return 2
               return 3
           concrete=sorted(concrete, key=rank)
-          to_try=auto_first[:4] + concrete[:6]
+          # Probe concrete free chat models first so a working provider can
+          # be confirmed even if auto/best-coding still prefers cfp.
+          to_try=concrete[:8] + auto_first[:4]
           for model in to_try:
               print("PROBE_START", model, flush=True)
               result=post(model)
