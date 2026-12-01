@@ -183,6 +183,7 @@ MCP_TO_QWEN = {
     "mcp_bash": "run_shell_command",
     "mcp_run_shell_command": "run_shell_command",
     "execute_command": "run_shell_command",
+    "execute_shell_command": "run_shell_command",
     "mcp_read_file": "read_file",
     "mcp_read": "read_file",
     "mcp_write_file": "write_file",
@@ -596,6 +597,48 @@ def _extract_named_json_envelopes(text: str) -> tuple[str, list]:
     return text, calls
 
 
+
+def _extract_plan_tool_lines(text: str) -> tuple[str, list]:
+    """Lift markdown plan lines such as:
+
+    1. `execute_shell_command` with `ls -la /home/yc-user/aether-build/`
+    4. `list_directory` with `/home/yc-user/aether-build` (if available)
+    """
+    calls: list[dict] = []
+    spans: list[tuple[int, int]] = []
+    for m in re.finditer(
+        r"`(execute_shell_command|run_shell_command|mcp_execute_command|mcp_shell|execute_command)`"
+        r"\s+with\s+`([^`]+)`",
+        text,
+        re.I,
+    ):
+        cmd = (m.group(2) or "").strip()
+        if not cmd:
+            continue
+        canon = _canonical_tool(m.group(1), {"command": cmd})
+        if canon:
+            calls.append(canon)
+            spans.append(m.span())
+    for m in re.finditer(
+        r"`(list_directory|mcp_list_directory|mcp_ls)`\s+with\s+`?(/[^`\s,;]+)`?",
+        text,
+        re.I,
+    ):
+        path = (m.group(2) or "").strip()
+        if not path:
+            continue
+        canon = _canonical_tool(m.group(1), {"path": path})
+        if canon:
+            calls.append(canon)
+            spans.append(m.span())
+    if calls:
+        new = text
+        for a, b in reversed(sorted(spans)):
+            new = new[:a] + new[b:]
+        text = new.strip()
+    return text, calls
+
+
 def extract_tool_calls(text: str) -> tuple[str, list]:
     """Lift common CFP text envelopes into OpenAI tool_calls. Conservative."""
     if not text or not text.strip():
@@ -725,6 +768,8 @@ def extract_tool_calls(text: str) -> tuple[str, list]:
         text, calls = _extract_mcp_envelopes(text)
     if not calls:
         text, calls = _extract_xml_envelopes(text)
+    if not calls:
+        text, calls = _extract_plan_tool_lines(text)
 
     # Remap mcp_* names from any earlier lift path into official Qwen tools.
     normalized = []
@@ -1167,6 +1212,23 @@ def _selftest() -> int:
     assert calls and calls[0]["name"] == "read_file", calls
     a = json.loads(calls[0]["arguments"])
     assert "lib.rs" in str(a.get("path") or a.get("file_path") or ""), a
+
+    # Markdown plan lines used after 12:49 Europe/Moscow
+    text, calls = extract_tool_calls(
+        "I will explore the Aether codebase to implement the Talk gaps.\n\n"
+        "**Tool Calls:**\n"
+        "1. `execute_shell_command` with `ls -la /home/yc-user/aether-build/`\n"
+        "2. `execute_shell_command` with `find /home/yc-user/aether-build/aether/core -type f -name \"*.rs\" | head -30`\n"
+        "4. `list_directory` with `/home/yc-user/aether-build` (if available) or `execute_shell_command` to find the rust directory.\n"
+    )
+    names = [c["name"] for c in calls]
+    assert names.count("run_shell_command") == 2, calls
+    assert "list_directory" in names, calls
+    args = [json.loads(c["arguments"]) for c in calls]
+    assert any("ls -la" in str(x.get("command") or "") for x in args), args
+    assert any("aether/core" in str(x.get("command") or "") and "*.rs" in str(x.get("command") or "") for x in args), args
+    assert any(str(x.get("path") or "").rstrip("/") == "/home/yc-user/aether-build" for x in args), args
+    assert "I will explore" in text
 
     # compact keeps action at the end under cap
     long = "PAD " * 3000 + "\nRequired: run cargo test and implement Talk gaps."
