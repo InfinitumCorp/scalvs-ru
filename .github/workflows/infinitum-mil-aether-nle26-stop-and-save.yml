@@ -1,0 +1,113 @@
+name: infinitum-mil-aether-nle26-stop-and-save
+
+# Temporary dispatch-only: stop the Aether Qwen loop on MIL (leave OmniRoute),
+# snapshot git progress, upload a bundle/patch artifact for GitHub. Does not
+# change deploy-yandex.yml. Does not open ports. Never prints secrets.
+# Does not restart the loop.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  stop-and-save:
+    name: stop loop and snapshot Aether
+    runs-on: [self-hosted, yandex-ru, russia-web]
+    timeout-minutes: 15
+    steps:
+      - name: Stop services and snapshot repo
+        env:
+          SSH_KEY: ${{ secrets.YANDEX_INFINITUM_SSH }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SSH_KEY:-}" ]; then echo "missing required secrets"; exit 1; fi
+          umask 077
+          KEY=$(mktemp)
+          OUT=$(mktemp -d)
+          printf '%s\n' "$SSH_KEY" > "$KEY"
+          chmod 600 "$KEY"
+          cleanup() { rm -f "$KEY"; }
+          trap cleanup EXIT
+          SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=40)
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'bash -s' << 'REMOTE'
+          set +e
+          umask 077
+          ROOT=/home/yc-user/aether-build
+          SAVE=/tmp/nle26-stop-save
+          rm -rf "$SAVE"
+          mkdir -p "$SAVE"
+          ts() { date "+%Y-%m-%d %H:%M:%S Europe/Moscow"; }
+          echo "NLE26_STOP_SAVE $(ts) host=$(hostname)" | tee "$SAVE/report.txt"
+          echo "---- stop services (leave OmniRoute) ----" | tee -a "$SAVE/report.txt"
+          systemctl --user stop aether-qwen-code.service >>"$SAVE/report.txt" 2>&1
+          systemctl --user disable aether-qwen-code.service >>"$SAVE/report.txt" 2>&1
+          systemctl --user stop cfp-nonstream-proxy.service >>"$SAVE/report.txt" 2>&1
+          systemctl --user disable cfp-nonstream-proxy.service >>"$SAVE/report.txt" 2>&1
+          # leftover loop/proxy processes only; do not touch OmniRoute or llama
+          pkill -f '/home/yc-user/aether-build/bin/qwen-loop.sh' >>"$SAVE/report.txt" 2>&1 || true
+          pkill -f 'cfp-nonstream-proxy.py' >>"$SAVE/report.txt" 2>&1 || true
+          sleep 1
+          echo "SERVICE_QWEN=$(systemctl --user is-active aether-qwen-code.service 2>/dev/null)" | tee -a "$SAVE/report.txt"
+          echo "SERVICE_PROXY=$(systemctl --user is-active cfp-nonstream-proxy.service 2>/dev/null)" | tee -a "$SAVE/report.txt"
+          echo "---- leftover procs (qwen/proxy/loop) ----" | tee -a "$SAVE/report.txt"
+          pgrep -af 'qwen-loop|cfp-nonstream-proxy|/npm-global/bin/qwen ' >>"$SAVE/report.txt" 2>&1 || echo "no leftover qwen/proxy procs" | tee -a "$SAVE/report.txt"
+          echo "---- OmniRoute listen (left running) ----" | tee -a "$SAVE/report.txt"
+          ss -ltn | grep -E '20128|20129' >>"$SAVE/report.txt" 2>&1 || true
+          curl -sS --max-time 5 --noproxy '*' -o /dev/null -w "omniroute_health_http=%{http_code}\n" http://127.0.0.1:20128/health | tee -a "$SAVE/report.txt"
+          echo "---- aether git ----" | tee -a "$SAVE/report.txt"
+          if [ -d "$ROOT/aether/.git" ]; then
+            git -C "$ROOT/aether" rev-parse --abbrev-ref HEAD | tee "$SAVE/branch.txt" | tee -a "$SAVE/report.txt"
+            git -C "$ROOT/aether" rev-parse HEAD | tee "$SAVE/HEAD.txt" | tee -a "$SAVE/report.txt"
+            git -C "$ROOT/aether" status -sb | tee "$SAVE/status-sb.txt" | tee -a "$SAVE/report.txt"
+            git -C "$ROOT/aether" status --porcelain | tee "$SAVE/porcelain.txt"
+            git -C "$ROOT/aether" log --oneline --decorate -12 | tee "$SAVE/log.txt" | tee -a "$SAVE/report.txt"
+            git -C "$ROOT/aether" diff > "$SAVE/unstaged.diff"
+            git -C "$ROOT/aether" diff --cached > "$SAVE/staged.diff"
+            git -C "$ROOT/aether" ls-files --others --exclude-standard > "$SAVE/untracked.txt"
+            if [ -s "$SAVE/porcelain.txt" ]; then
+              echo "TREE_DIRTY=yes" | tee -a "$SAVE/report.txt"
+              git -C "$ROOT/aether" diff --stat | tee -a "$SAVE/report.txt"
+              # tarball of dirty and untracked paths, excluding secret-like names
+              cd "$ROOT/aether"
+              {
+                git diff --name-only
+                git diff --cached --name-only
+                git ls-files --others --exclude-standard
+              } | awk 'BEGIN{IGNORECASE=1} !/(^|\/)\.env($|\.)|secret|credential|id_rsa|\.pem$|\.key$|sand-secrets/' > "$SAVE/dirty-paths.txt"
+              if [ -s "$SAVE/dirty-paths.txt" ]; then
+                tar -czf "$SAVE/dirty-files.tar.gz" -T "$SAVE/dirty-paths.txt" 2>>"$SAVE/report.txt" || true
+              fi
+            else
+              echo "TREE_DIRTY=no" | tee -a "$SAVE/report.txt"
+            fi
+            git -C "$ROOT/aether" bundle create "$SAVE/aether-feat-aether-full-build.bundle" --all >>"$SAVE/report.txt" 2>&1
+            echo "BUNDLE_OK=yes" | tee -a "$SAVE/report.txt"
+          else
+            echo "AETHER_REPO=missing" | tee -a "$SAVE/report.txt"
+          fi
+          if [ -f "$ROOT/state/STATUS.md" ]; then
+            cp -a "$ROOT/state/STATUS.md" "$SAVE/STATUS.md"
+            ls -la "$ROOT/state/STATUS.md" | tee -a "$SAVE/report.txt"
+          fi
+          if [ -f "$ROOT/logs/qwen-loop.log" ]; then
+            sed -E "s/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g; s/(OMNIROUTE_API_KEY|OPENAI_API_KEY|apiKey|api_key)[=:][[:space:]]*[^[:space:]]+/\1=***REDACTED***/g" "$ROOT/logs/qwen-loop.log" | tail -n 250 > "$SAVE/qwen-loop.tail.log"
+            wc -c "$ROOT/logs/qwen-loop.log" | tee -a "$SAVE/report.txt"
+          fi
+          echo "NLE26_STOP_SAVE_DONE $(ts)" | tee -a "$SAVE/report.txt"
+          REMOTE
+          scp -q "${SSH_OPTS[@]}" -r yc-user@10.130.0.12:/tmp/nle26-stop-save/. "$OUT/"
+          echo "==== REPORT ===="
+          cat "$OUT/report.txt"
+          mkdir -p "$GITHUB_WORKSPACE/nle26-stop-save"
+          cp -a "$OUT/." "$GITHUB_WORKSPACE/nle26-stop-save/"
+          # drop empty diffs to keep the artifact tidy
+          find "$GITHUB_WORKSPACE/nle26-stop-save" -type f -empty -delete || true
+      - name: Upload snapshot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aether-feat-progress
+          path: nle26-stop-save/
+          if-no-files-found: error
+          retention-days: 14
