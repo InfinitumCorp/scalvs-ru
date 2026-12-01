@@ -1,0 +1,432 @@
+name: infinitum-mil-omniroute-cfp-fix-and-probe
+
+# Temporary dispatch-only job: diagnose the Cloudflare Playground 502 after
+# Chromium install, fix launch/deps if possible, retry auto/best-coding and
+# auto/coding:free, then exhaust remaining no-signup free chat paths.
+# Does not change deploy-yandex.yml.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fix-and-probe:
+    name: fix CFP session and exhaust free chat paths
+    runs-on: [self-hosted, yandex-ru, russia-web]
+    timeout-minutes: 30
+    steps:
+      - name: Diagnose, fix if possible, and probe
+        env:
+          SSH_KEY: ${{ secrets.YANDEX_INFINITUM_SSH }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SSH_KEY:-}" ]; then
+            echo "missing required secrets"
+            exit 1
+          fi
+          umask 077
+          KEY=$(mktemp)
+          printf '%s\n' "$SSH_KEY" > "$KEY"
+          chmod 600 "$KEY"
+          cleanup() { rm -f "$KEY"; }
+          trap cleanup EXIT
+          SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
+
+          PROXY_IP=$(ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 | head -n1)
+          PROXY_PORT=8888
+          if [ -z "$PROXY_IP" ]; then
+            echo "could not detect russia-web internal IPv4"
+            exit 1
+          fi
+          echo "russia-web internal IP is $PROXY_IP"
+
+          ADMIN_HOST=""
+          for h in 127.0.0.1 10.131.0.24; do
+            if ssh "${SSH_OPTS[@]}" "yc-user@${h}" 'echo ok && sudo -n true' >/tmp/admin-ssh-test 2>&1; then
+              ADMIN_HOST="$h"
+              break
+            fi
+          done
+          if [ -z "$ADMIN_HOST" ]; then
+            echo "could not SSH as yc-user to russia-web"
+            cat /tmp/admin-ssh-test || true
+            exit 1
+          fi
+          echo "russia-web yc-user SSH via $ADMIN_HOST"
+
+          if ! ssh "${SSH_OPTS[@]}" "yc-user@${ADMIN_HOST}" 'systemctl --user is-active mil-http-proxy.service' >/dev/null 2>&1; then
+            echo "proxy is not active"
+            ssh "${SSH_OPTS[@]}" "yc-user@${ADMIN_HOST}" 'systemctl --user --no-pager --full status mil-http-proxy.service' || true
+            exit 1
+          fi
+          echo "proxy is active"
+
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 "PROXY_IP='$PROXY_IP' PROXY_PORT='$PROXY_PORT' bash -s" <<'REMOTE'
+          set -euo pipefail
+          redact() { sed -E 's/(sk-[A-Za-z0-9._-]+|Bearer [A-Za-z0-9._-]+|or-[A-Za-z0-9._-]+|omni[_-][A-Za-z0-9._-]+|-----BEGIN[^-]+-----|-----END[^-]+-----)/[redacted]/g'; }
+          echo "host=$(hostname) user=$(whoami)"
+          export PATH="/usr/local/bin:$PATH"
+          hash -r
+          PROXY_URL="http://${PROXY_IP}:${PROXY_PORT}"
+          echo "Using outbound proxy $PROXY_URL"
+          export http_proxy="$PROXY_URL" https_proxy="$PROXY_URL" HTTP_PROXY="$PROXY_URL" HTTPS_PROXY="$PROXY_URL"
+          export no_proxy="127.0.0.1,localhost,10.0.0.0/8" NO_PROXY="127.0.0.1,localhost,10.0.0.0/8"
+          export PLAYWRIGHT_BROWSERS_PATH="$HOME/.omniroute/packs/browser-runtime/browsers"
+
+          echo "===== resources ====="
+          awk '/MemTotal|MemFree|MemAvailable|SwapTotal|SwapFree/ {printf "%s %s kB\n", $1, $2}' /proc/meminfo
+          df -B1 -P / | awk 'NR==1 || $6=="/"'
+          df -h /dev/shm 2>/dev/null || true
+          mount | awk '/\/dev\/shm/ {print}' || true
+
+          CHROME="$HOME/.omniroute/packs/browser-runtime/browsers/chromium-1255/chrome-linux64/chrome"
+          echo "===== chrome binary ====="
+          ls -l "$CHROME" 2>&1 || echo "chrome_missing"
+          echo "===== ldd missing libs ====="
+          if [ -x "$CHROME" ]; then
+            ldd "$CHROME" 2>&1 | awk '/not found/ {print}' || true
+            echo "ldd_missing_count $(ldd "$CHROME" 2>/dev/null | awk '/not found/' | wc -l)"
+          fi
+
+          echo "===== chrome smoke launch (short, no network page) ====="
+          if [ -x "$CHROME" ]; then
+            # Capture why launch fails. Timeout quickly.
+            set +e
+            timeout 15 "$CHROME" --headless=new --disable-gpu --dump-dom about:blank >/tmp/or-chrome-smoke.out 2>/tmp/or-chrome-smoke.err
+            echo "chrome_plain_exit=$?"
+            redact < /tmp/or-chrome-smoke.err | tail -n 40 || true
+            timeout 15 "$CHROME" --headless=new --no-sandbox --disable-dev-shm-usage --disable-gpu --dump-dom about:blank >/tmp/or-chrome-ns.out 2>/tmp/or-chrome-ns.err
+            echo "chrome_nosandbox_exit=$?"
+            redact < /tmp/or-chrome-ns.err | tail -n 40 || true
+            set -e
+          fi
+
+          echo "===== omniroute logs (sanitized, playground/chrome/playwright) ====="
+          journalctl --user -u omniroute.service --since "20 minutes ago" --no-pager -n 200 2>/dev/null | redact | rg -i "playwright|chromium|chrome|playground|cloudflare|cfp|sandbox|executable|browser session|Attention Required|fingerprint|error|fail" || true
+          echo "----- log files -----"
+          ls -la "$HOME/.omniroute" 2>/dev/null | awk '{print $1,$5,$9}' || true
+          find "$HOME/.omniroute" -maxdepth 3 -type f \( -name '*.log' -o -name '*log*' \) 2>/dev/null | head
+          # Do not cat whole env or db. Only grep recent logs.
+          find "$HOME/.omniroute" -maxdepth 4 -type f -name '*.log' 2>/dev/null | while read -r f; do
+            echo "LOGFILE $f"
+            rg -i "playwright|chromium|chrome|playground|cloudflare|cfp|sandbox|executable|browser session|Attention Required|fingerprint" "$f" 2>/dev/null | tail -n 80 | redact || true
+          done
+
+          # If Chrome cannot start without --no-sandbox, wrap the binary and
+          # point CLOUDFLARE_PLAYGROUND_CHROME_PATH at the wrapper. OmniRoute's
+          # official BROWSER_ARGS do not include --no-sandbox.
+          WRAP="$HOME/.omniroute/packs/browser-runtime/chrome-wrapped"
+          NEED_RESTART=0
+          if [ -x "$CHROME" ]; then
+            if ! grep -q 'chrome_plain_exit=0' <<<"$(echo chrome_plain_exit_placeholder)"; then
+              :
+            fi
+            PLAIN_OK=0
+            NS_OK=0
+            timeout 15 "$CHROME" --headless=new --disable-gpu --dump-dom about:blank >/dev/null 2>&1 && PLAIN_OK=1 || PLAIN_OK=0
+            timeout 15 "$CHROME" --headless=new --no-sandbox --disable-dev-shm-usage --disable-gpu --dump-dom about:blank >/dev/null 2>&1 && NS_OK=1 || NS_OK=0
+            echo "chrome_recheck plain=$PLAIN_OK nosandbox=$NS_OK"
+            if [ "$PLAIN_OK" != 1 ]; then
+              echo "Installing Playwright OS deps if possible (sudo, no /usr/local unpack)"
+              set +e
+              if sudo -n true 2>/dev/null; then
+                (cd "$HOME/.omniroute/packs/browser-runtime" && sudo -n /usr/local/bin/npx --yes playwright install-deps chromium) >/tmp/or-pw-deps.log 2>&1
+                echo "install-deps_exit=$?"
+                redact < /tmp/or-pw-deps.log | tail -n 60 || true
+              else
+                echo "sudo_not_available_for_deps"
+              fi
+              timeout 15 "$CHROME" --headless=new --disable-gpu --dump-dom about:blank >/dev/null 2>&1 && PLAIN_OK=1 || PLAIN_OK=0
+              timeout 15 "$CHROME" --headless=new --no-sandbox --disable-dev-shm-usage --disable-gpu --dump-dom about:blank >/dev/null 2>&1 && NS_OK=1 || NS_OK=0
+              echo "chrome_after_deps plain=$PLAIN_OK nosandbox=$NS_OK"
+              set -e
+            fi
+            if [ "$PLAIN_OK" != 1 ] && [ "$NS_OK" = 1 ]; then
+              echo "WRAPPING_CHROME with --no-sandbox --disable-dev-shm-usage"
+              umask 022
+              cat > "$WRAP" <<WRAP
+          #!/bin/bash
+          exec "$CHROME" --no-sandbox --disable-dev-shm-usage --disable-gpu "\$@"
+          WRAP
+              chmod 755 "$WRAP"
+              python3 - <<'PY'
+          from pathlib import Path
+          import re
+          wrap = str(Path.home() / ".omniroute/packs/browser-runtime/chrome-wrapped")
+          wanted = {
+              "OMNIROUTE_SERVER_HOST": "127.0.0.1",
+              "REQUIRE_API_KEY": "true",
+              "PLAYWRIGHT_BROWSERS_PATH": str(Path.home() / ".omniroute/packs/browser-runtime/browsers"),
+              "CLOUDFLARE_PLAYGROUND_CHROME_PATH": wrap,
+          }
+          envf = Path.home() / ".omniroute/.env"
+          lines = envf.read_text(errors="replace").splitlines() if envf.exists() else []
+          seen=set(); out=[]
+          for line in lines:
+              raw=line.strip()
+              if not raw or raw.startswith("#") or "=" not in raw:
+                  out.append(line); continue
+              key=raw.split("=",1)[0].strip()
+              if key in wanted:
+                  out.append(f"{key}={wanted[key]}"); seen.add(key)
+              else:
+                  out.append(line)
+          for k,v in wanted.items():
+              if k not in seen:
+                  out.append(f"{k}={v}")
+          envf.write_text("\n".join(out)+"\n"); envf.chmod(0o600)
+          unit = Path.home() / ".config/systemd/user/omniroute.service"
+          if unit.exists():
+              text=unit.read_text(errors="replace")
+              for key,val in wanted.items():
+                  line=f"Environment={key}={val}"
+                  pat=re.compile(rf"^Environment={re.escape(key)}=.*$", re.M)
+                  if pat.search(text):
+                      text=pat.sub(line, text)
+                  else:
+                      text=text.replace("[Service]", "[Service]\n"+line, 1)
+              unit.write_text(text)
+              print("wrapper_env_updated yes")
+          else:
+              print("unit_missing")
+          PY
+              NEED_RESTART=1
+            elif [ "$PLAIN_OK" = 1 ]; then
+              echo "chrome_launches_without_wrapper"
+            else
+              echo "chrome_still_cannot_launch"
+            fi
+          fi
+
+          if [ "$NEED_RESTART" = 1 ] || [ "${PLAIN_OK:-0}" = 1 ]; then
+            # Restart after deps even if no wrapper, so new libs are picked up.
+            if [ "$NEED_RESTART" = 1 ] || [ "${PLAIN_OK:-0}" = 1 ]; then
+              echo "===== restart OmniRoute ====="
+              /usr/local/bin/omniroute stop || true
+              systemctl --user daemon-reload || true
+              systemctl --user stop omniroute.service || true
+              sleep 2
+              systemctl --user start omniroute.service || /usr/local/bin/omniroute serve --headless --port 20128 --daemon || true
+              ok=0
+              for i in $(seq 1 30); do
+                if curl -sf --max-time 3 http://127.0.0.1:20128/api/monitoring/health >/dev/null 2>&1; then
+                  echo "health ok after restart (${i})"
+                  ok=1
+                  break
+                fi
+                sleep 2
+              done
+              if [ "$ok" != 1 ]; then
+                echo "HEALTH FAILED after restart"
+                exit 1
+              fi
+            fi
+          fi
+
+          echo "===== listen / health ====="
+          ss -ltn | awk 'NR==1 || /:20128/'
+          if ss -ltn | awk '$4 ~ /:20128$/ && $4 !~ /^127\.0\.0\.1:|^\[::1\]:/ {found=1} END{exit !found}'; then
+            echo "BIND_NOT_LOOPBACK"
+            exit 1
+          fi
+          curl -sS --max-time 5 http://127.0.0.1:20128/api/monitoring/health; echo
+
+          if [ ! -s ~/.infinitum-secrets/OMNIROUTE_API_KEY ]; then
+            echo "KEY_MISSING"
+            exit 1
+          fi
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          key = Path.home().joinpath(".infinitum-secrets/OMNIROUTE_API_KEY").read_text().strip()
+          Path("/tmp/or-auth-header").write_text("Authorization: Bearer " + key + "\n")
+          os.chmod("/tmp/or-auth-header", 0o600)
+          print("auth_header_ready yes")
+          PY
+
+          echo "===== catalog sweep (noauth + searches) ====="
+          /usr/local/bin/omniroute providers available --category noauth 2>&1 | redact || true
+          for q in puter horde pollinations g4f groq gemini huggingface openrouter 'ai horde' text-horde kobold; do
+            echo "----- search $q -----"
+            /usr/local/bin/omniroute providers available --search "$q" 2>&1 | redact | awk 'BEGIN{skip=1} /Available Providers|providers available|No available|ID |^[^ ].*[[:space:]](noauth|api-key|oauth|local|free)/{skip=0} skip==0{print}' || true
+          done
+          echo "===== configured providers ====="
+          /usr/local/bin/omniroute providers list 2>&1 | redact || true
+
+          echo "===== probes ====="
+          python3 - <<'PY'
+          import json, urllib.request, urllib.error, pathlib, time, re, subprocess, os
+
+          def redact_text(s):
+              return re.sub(
+                  r"(sk-[A-Za-z0-9._-]+|Bearer [A-Za-z0-9._-]+|or-[A-Za-z0-9._-]+|omni[_-][A-Za-z0-9._-]+)",
+                  "[redacted]",
+                  s or "",
+              )
+
+          key = pathlib.Path.home().joinpath(".infinitum-secrets/OMNIROUTE_API_KEY").read_text().strip()
+          headers = {
+              "Content-Type": "application/json",
+              "Accept": "application/json",
+              "Authorization": "Bearer " + key,
+          }
+
+          def post(model, timeout=180):
+              body = {
+                  "model": model,
+                  "messages": [{"role": "user", "content": "Reply with the single word pong."}],
+                  "max_tokens": 32,
+                  "temperature": 0,
+              }
+              req = urllib.request.Request(
+                  "http://127.0.0.1:20128/v1/chat/completions",
+                  data=json.dumps(body).encode(),
+                  headers=headers,
+                  method="POST",
+              )
+              t0 = time.time()
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as resp:
+                      raw, hdrs, status = resp.read(), dict(resp.headers), resp.status
+              except urllib.error.HTTPError as e:
+                  raw, hdrs, status = e.read(), dict(e.headers), e.code
+              except Exception as e:
+                  return {
+                      "model_requested": model,
+                      "error": type(e).__name__,
+                      "error_msg": redact_text(str(e))[:400],
+                  }
+              elapsed = round(time.time() - t0, 2)
+              try:
+                  payload = json.loads(raw.decode("utf-8", "replace") or "{}")
+              except Exception:
+                  payload = None
+              snippet = ""
+              used = None
+              if isinstance(payload, dict):
+                  used = payload.get("model")
+                  choices = payload.get("choices") or []
+                  if choices and isinstance(choices[0], dict):
+                      msg = choices[0].get("message") or {}
+                      snippet = msg.get("content") or choices[0].get("text") or ""
+              interesting = {}
+              for hk, hv in hdrs.items():
+                  l = hk.lower()
+                  if l.startswith("x-omniroute") or l in ("x-request-id", "x-model", "x-provider"):
+                      interesting[hk] = redact_text(str(hv))[:500]
+              err = None
+              if isinstance(payload, dict):
+                  err = payload.get("error")
+                  if isinstance(err, dict):
+                      err = {k: redact_text(str(err.get(k)))[:500] for k in list(err)[:8]}
+                  elif err is not None:
+                      err = redact_text(str(err))[:500]
+              return {
+                  "model_requested": model,
+                  "http_status": status,
+                  "elapsed_s": elapsed,
+                  "model_used": used,
+                  "headers": interesting,
+                  "snippet": redact_text(str(snippet))[:240],
+                  "error": err,
+              }
+
+          def get_models():
+              req = urllib.request.Request(
+                  "http://127.0.0.1:20128/v1/models",
+                  headers=headers,
+                  method="GET",
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode())
+
+          data = get_models()
+          ids = [m.get("id") for m in data.get("data", []) if isinstance(m, dict) and m.get("id")]
+          print("model_count", len(ids))
+          from collections import Counter
+          prefixes = Counter(str(i).split("/", 1)[0] for i in ids)
+          print("model_prefixes")
+          for p, c in prefixes.most_common():
+              print(f"  {p} {c}")
+
+          def is_image_or_media(mid, row=None):
+              s = str(mid).lower()
+              if any(x in s for x in ("veo", "seedance", "video", "image", "audio", "whisper", "tts", "embed", "diffusion", "sdxl", "inpainting", "pony", "furry")):
+                  return True
+              if row and isinstance(row, dict):
+                  blob = json.dumps(row, default=str).lower()
+                  if any(k in blob for k in ("image-generation", "image_generation", '"modality": "image"', "text-to-image")):
+                      return True
+              return False
+
+          # Identify possible text models for horde / other noauth chat
+          horde_text = []
+          rows = data.get("data", [])
+          for m in rows:
+              mid = m.get("id") if isinstance(m, dict) else None
+              if not mid or not str(mid).startswith("aihorde/"):
+                  continue
+              blob = json.dumps(m, default=str).lower()
+              if "image" in blob and "chat" not in blob and "text" not in blob:
+                  # still might be image
+                  if is_image_or_media(mid, m):
+                      continue
+              if not is_image_or_media(mid, m):
+                  horde_text.append(mid)
+              elif any(x in str(mid).lower() for x in ("llama", "mistral", "qwen", "gemma", "phi", "hermes", "mythomax", "pith", "wizard", "zephyr", "command-r", "deepseek")):
+                  horde_text.append(mid)
+          print("horde_maybe_text", horde_text[:40], "count", len(horde_text))
+
+          ddg = [i for i in ids if str(i).startswith("ddgw/")]
+          cfp = [i for i in ids if str(i).startswith("cfp/")]
+          pol = [i for i in ids if str(i).lower().startswith(("pollinations/", "pol/", "g4fpol/", "g4f-pollinations/"))]
+          print("ddg_models", ddg)
+          print("cfp_count", len(cfp))
+          print("pollinations_models", pol)
+
+          candidates = ["auto/best-coding", "auto/coding:free"]
+          # One direct CFP model too, in case combo short-circuits
+          if cfp:
+              candidates.append(cfp[0] if "kimi-k2.7-code" not in "".join(cfp) else next((x for x in cfp if "kimi-k2.7-code" in x), cfp[0]))
+              for prefer in ("glm-4.7-flash", "glm-5.2", "gpt-oss-20b", "llama-3.1-8b"):
+                  for x in cfp:
+                      if prefer in x and x not in candidates:
+                          candidates.append(x)
+                          break
+          candidates.extend(ddg)
+          candidates.extend(horde_text[:3])
+          # unique
+          seen=set(); ordered=[]
+          for c in candidates:
+              if c not in seen:
+                  seen.add(c); ordered.append(c)
+
+          results=[]
+          success=None
+          for model in ordered:
+              print("PROBE_START", model, flush=True)
+              result=post(model)
+              results.append(result)
+              print("PROBE_RESULT", json.dumps(result, ensure_ascii=False), flush=True)
+              if result.get("http_status")==200 and result.get("snippet"):
+                  success=result
+                  break
+          open("/tmp/or-probe-results.json","w").write(json.dumps(results, indent=2))
+          if success:
+              print("PROBE_SUCCESS", json.dumps(success, ensure_ascii=False))
+          else:
+              print("PROBE_FAILED")
+          PY
+
+          echo "===== logs after probe (sanitized) ====="
+          journalctl --user -u omniroute.service --since "10 minutes ago" --no-pager -n 250 2>/dev/null | redact | rg -i "playwright|chromium|chrome|playground|cloudflare|cfp|sandbox|executable|browser session|Attention Required|fingerprint|lib.*not found|Failed to launch|error" || true
+
+          echo "===== resources final ====="
+          awk '/MemTotal|MemFree|MemAvailable|SwapFree/ {printf "%s %s kB\n", $1, $2}' /proc/meminfo
+          df -B1 -P / | awk 'NR==1 || $6=="/"'
+          ss -ltn | awk 'NR==1 || /:20128/'
+          curl -sS --max-time 5 http://127.0.0.1:20128/api/monitoring/health; echo
+          echo CFP_FIX_STEP_DONE
+          rm -f /tmp/or-auth-header
+          REMOTE
