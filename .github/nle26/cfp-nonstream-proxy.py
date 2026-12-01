@@ -95,14 +95,21 @@ def _normalize(messages: list) -> list[dict]:
 
 
 
-def _is_injector_noise(text: str) -> bool:
-    """Drop Qwen Skill-catalog system reminders so they cannot become last_instr."""
-    head = (text or "").lstrip()[:1200]
-    if head.startswith("<system-reminder>"):
-        return True
-    if "The following skills are available for use with the Skill tool" in head:
-        return True
-    return False
+_REMINDER_BLOCK = re.compile(r"<system-reminder>[\s\S]*?</system-reminder>", re.I)
+
+def _strip_injector_noise(text: str) -> str:
+    """Remove Qwen Skill-catalog reminders but keep the real user instruction.
+
+    A first version dropped any user message that *started* with
+    <system-reminder>, which also discarded the continue prompt when Qwen
+    prefixed it in the same message. After a4474fb every post-restart compact
+    was usable=0 / in_chars=0 and upstream 502 followed.
+    """
+    t = text or ""
+    t = _REMINDER_BLOCK.sub("", t)
+    if "<system-reminder>" in t.lower():
+        t = re.sub(r"<system-reminder>[\s\S]*$", "", t, flags=re.I)
+    return t.strip()
 
 
 def compact_messages(messages: list) -> tuple[list, dict]:
@@ -110,9 +117,13 @@ def compact_messages(messages: list) -> tuple[list, dict]:
     usable, skipped = _normalize(messages)
     filtered = []
     for m in usable:
-        if m.get("role") == "user" and _is_injector_noise(m.get("content") or ""):
-            skipped += 1
-            continue
+        body = m.get("content") or ""
+        if m.get("role") == "user":
+            body = _strip_injector_noise(body)
+            if not body:
+                skipped += 1
+                continue
+            m = {"role": "user", "content": body}
         filtered.append(m)
     usable = filtered
     sizes = [{"role": m["role"], "chars": len(m["content"])} for m in usable]
@@ -1884,6 +1895,20 @@ def _selftest() -> int:
     assert "The following skills are available" not in blob, blob[:400]
     assert "REQUIRED NEXT ACTION" in blob
     assert "cat /home/yc-user/aether-build/aether/core/src/lib.rs" in blob
+
+    mixed = (
+        "<system-reminder>\nThe following skills are available for use with the Skill tool.\n"
+        + ("skill-entry " * 200)
+        + "\n</system-reminder>\n\n"
+        "THIS TURN, emit a tool call immediately.\n"
+        "cat /home/yc-user/aether-build/aether/core/src/lib.rs\n"
+    )
+    kept, info = compact_messages([{"role": "user", "content": mixed}])
+    blob = "\n".join(m["content"] for m in kept)
+    assert "The following skills are available" not in blob, blob[:400]
+    assert "cat /home/yc-user/aether-build/aether/core/src/lib.rs" in blob
+    assert "THIS TURN" in blob
+    assert info["usable"] >= 1 and info["in_chars"] > 0
 
     print("selftest_ok", "out_chars", info["out_chars"])
     return 0
