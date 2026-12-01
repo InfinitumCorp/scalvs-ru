@@ -386,6 +386,57 @@ def _extract_mcp_envelopes(text: str) -> tuple[str, list]:
     return text, calls
 
 
+
+def _extract_xml_envelopes(text: str) -> tuple[str, list]:
+    """Lift XML tool tags the model emits instead of OpenAI tool_calls, e.g.
+
+    <read_file>
+    <path>/home/yc-user/aether-build/state/STATUS.md</path>
+    </read_file>
+    """
+    tag_re = re.compile(
+        r"<(mcp_[A-Za-z0-9_]+|read_file|write_file|run_shell_command|execute_command|"
+        r"list_directory|list_dir|replace|glob|grep_search|read_many_files)>\s*([\s\S]*?)</\1>",
+        re.I,
+    )
+    calls: list[dict] = []
+    spans: list[tuple[int, int]] = []
+    for m in tag_re.finditer(text):
+        name = m.group(1)
+        body = m.group(2) or ""
+        args: dict = {}
+        for km in re.finditer(r"<([A-Za-z0-9_]+)>\s*([\s\S]*?)\s*</\1>", body):
+            args[km.group(1).lower()] = km.group(2)
+        if not args:
+            bare = body.strip()
+            if bare:
+                args = {"_bare": bare}
+        if "_bare" in args:
+            bare = args.pop("_bare")
+            lname = name.lower()
+            if lname in {"run_shell_command", "execute_command", "mcp_execute_command", "mcp_shell", "mcp_bash"}:
+                args["command"] = bare
+            else:
+                args["path"] = bare.splitlines()[0].strip()
+        # Directory paths should be listed, not read as a file.
+        path = str(args.get("path") or args.get("file_path") or "")
+        mapped_name = name
+        if name.lower() in {"read_file", "mcp_read_file", "mcp_read"}:
+            base = path.rstrip("/").split("/")[-1]
+            if path.endswith("/") or base in {"src", "core", "lib", "bin", "tests", "test", "aether"}:
+                mapped_name = "list_directory"
+        canon = _canonical_tool(mapped_name, args)
+        if canon:
+            calls.append(canon)
+            spans.append(m.span())
+    if calls:
+        new = text
+        for a, b in reversed(spans):
+            new = new[:a] + new[b:]
+        text = new.strip()
+    return text, calls
+
+
 def extract_tool_calls(text: str) -> tuple[str, list]:
     """Lift common CFP text envelopes into OpenAI tool_calls. Conservative."""
     if not text or not text.strip():
@@ -508,6 +559,8 @@ def extract_tool_calls(text: str) -> tuple[str, list]:
 
     if not calls:
         text, calls = _extract_mcp_envelopes(text)
+    if not calls:
+        text, calls = _extract_xml_envelopes(text)
 
     # Remap mcp_* names from any earlier lift path into official Qwen tools.
     normalized = []
@@ -700,7 +753,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         if self.command != "HEAD":
-            self.wfile.write(raw)
+            try:
+                self.wfile.write(raw)
+                self.wfile.flush()
+            except BrokenPipeError:
+                sys.stderr.write("proxy client_closed after %s %s (sse=%s lift_len=%s)\n" % (
+                    self.command, self.path, want_sse, len(raw)))
 
     def do_GET(self):
         self._forward()
@@ -780,6 +838,21 @@ def _selftest() -> int:
     wargs = json.loads(calls[0]["arguments"])
     assert "demo.rs" in (wargs.get("path") or wargs.get("file_path"))
     assert "fn hello" in wargs["content"]
+    # XML <read_file> as seen in post-mcp-lift turns
+    text, calls = extract_tool_calls(
+        "I'll implement Talk gaps.\n\n"
+        "<read_file>\n<path>/home/yc-user/aether-build/state/STATUS.md</path>\n</read_file>\n"
+    )
+    assert len(calls) == 1, calls
+    assert calls[0]["name"] == "read_file", calls
+    rargs = json.loads(calls[0]["arguments"])
+    assert "STATUS.md" in (rargs.get("path") or rargs.get("file_path")), rargs
+    assert "Talk gaps" in text
+    # Directory path should become list_directory
+    _, calls = extract_tool_calls(
+        "<read_file>\n<path>/home/yc-user/aether-build/aether/core/src</path>\n</read_file>\n"
+    )
+    assert calls and calls[0]["name"] == "list_directory", calls
     # compact keeps action at the end under cap
     long = "PAD " * 3000 + "\nRequired: run cargo test and implement Talk gaps."
     kept, info = compact_messages([{"role": "user", "content": long}])
