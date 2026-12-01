@@ -21,6 +21,18 @@ if [ -f "$LOG" ]; then
     | sed -E 's/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g'
 fi
 
+echo "---- pre-restart 502/health inspect (body discarded; no secrets) ----"
+curl -sS --max-time 8 --noproxy '*' -o /dev/null -w "proxy_models_http=%{http_code}\n" http://127.0.0.1:20129/v1/models || echo "proxy_models_http=fail"
+curl -sS --max-time 8 --noproxy '*' -o /dev/null -w "omni_health_http=%{http_code}\n" http://127.0.0.1:20128/health || echo "omni_health_http=fail"
+echo "---- recent proxy 502/circuit lines ----"
+journalctl --user -u cfp-nonstream-proxy.service --since "20 minutes ago" --no-pager 2>/dev/null \
+  | grep -E 'sse_complete|upstream_502|client_closed|cooling|circuit' | tail -n 40 \
+  | sed -E 's/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g' || true
+echo "---- recent omniroute error/502 lines ----"
+journalctl --user -u omniroute.service --since "20 minutes ago" --no-pager 2>/dev/null \
+  | grep -Ei '502|circuit|cooling|error|kimi|all_targets' | tail -n 40 \
+  | sed -E 's/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g' || true
+
 echo "---- syntax-check and selftest BEFORE any restart ----"
 python3 -m py_compile "$STAGE/cfp-nonstream-proxy.py"
 python3 "$STAGE/cfp-nonstream-proxy.py" --selftest
@@ -60,8 +72,23 @@ echo "MAIN_PID_AFTER=$(systemctl --user show -p MainPID --value aether-qwen-code
 echo "RESTART_OK=$restart_ok"
 ss -ltn | grep -E '20128|20129' || true
 
-echo "---- wait 180s for a post-fix turn that executes tools ----"
-sleep 180
+echo "---- wait up to 10m for sse_complete ok (502 backoff may pause the loop) ----"
+since_ts=$(date '+%Y-%m-%d %H:%M:%S')
+echo "WAIT_SINCE=$since_ts"
+ok_seen=0
+deadline=$((SECONDS + 600))
+while [ "$SECONDS" -lt "$deadline" ]; do
+  if journalctl --user -u cfp-nonstream-proxy.service --since "$since_ts" --no-pager 2>/dev/null \
+       | grep -q 'sse_complete ok'; then
+    ok_seen=1
+    echo "SSE_COMPLETE_OK_SEEN=1 $(ts)"
+    # Give the official client a little time to execute a lifted cat and log the result.
+    sleep 45
+    break
+  fi
+  sleep 15
+done
+echo "SSE_COMPLETE_OK_SEEN=$ok_seen $(ts)"
 
 echo "---- post-fix service ----"
 systemctl --user is-active aether-qwen-code.service cfp-nonstream-proxy.service || true

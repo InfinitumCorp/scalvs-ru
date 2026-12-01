@@ -14,7 +14,7 @@ jobs:
   mcp-lift:
     name: lift mcp envelopes, restart loop, verify a turn
     runs-on: [self-hosted, yandex-ru, russia-web]
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Checkout NLE-26 scripts
         uses: actions/checkout@v4

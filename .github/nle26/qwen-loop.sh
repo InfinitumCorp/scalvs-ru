@@ -108,6 +108,7 @@ if [ -z "$QWEN_BIN" ]; then
 fi
 
 turn=0
+fail_streak=0
 while true; do
   turn=$((turn + 1))
   rotate_if_huge "$LOG_DIR/qwen-loop.log"
@@ -163,5 +164,19 @@ while true; do
     echo "TURN_HAD_WORK=maybe-not; prose-only or no tool evidence; sharper retry next turn"
     touch "$STATE_DIR/need-tool-retry"
   fi
-  sleep 8
+  # Do not hammer CFP every ~8s on 502; a tight retry loop can keep a circuit open.
+  if grep -Eiq 'upstream status 502|upstream_502|API Error: upstream' "$STATE_DIR/last-turn.raw"; then
+    fail_streak=$((fail_streak + 1))
+    backoff=$((30 * 2 ** (fail_streak - 1)))
+    if [ "$backoff" -gt 300 ]; then
+      backoff=300
+    fi
+    echo "BACKOFF_502 streak=$fail_streak sleep=${backoff}s $(ts)"
+    sleep "$backoff"
+  else
+    if [ "${rc:-1}" -eq 0 ]; then
+      fail_streak=0
+    fi
+    sleep 8
+  fi
 done
