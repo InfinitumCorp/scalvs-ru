@@ -32,7 +32,7 @@ jobs:
           cleanup() { rm -f "$KEY"; }
           trap cleanup EXIT
           SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
-          SSH=(ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12)
+          SSH_MIL=(ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12)
           SCP=(scp "${SSH_OPTS[@]}")
 
           PROXY_IP=$(ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 | head -n1)
@@ -43,46 +43,24 @@ jobs:
           fi
           echo "russia-web internal IP is $PROXY_IP"
 
-          echo "Installing an internal-only HTTP proxy on russia-web..."
-          if ! command -v tinyproxy >/dev/null 2>&1; then
-            sudo DEBIAN_FRONTEND=noninteractive apt-get update -y
-            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tinyproxy
+          # Privileged steps on russia-web must use yc-user; the runner user has no sudo.
+          ADMIN_HOST=""
+          for h in 127.0.0.1 10.131.0.24; do
+            if ssh "${SSH_OPTS[@]}" "yc-user@${h}" 'echo ok && sudo -n true' >/tmp/admin-ssh-test 2>&1; then
+              ADMIN_HOST="$h"
+              break
+            fi
+          done
+          if [ -z "$ADMIN_HOST" ]; then
+            echo "could not SSH as yc-user to russia-web"
+            cat /tmp/admin-ssh-test || true
+            exit 1
           fi
-          sudo mkdir -p /etc/tinyproxy
-          sudo tee /etc/tinyproxy/tinyproxy-mil.conf >/dev/null <<EOF
-          User tinyproxy
-          Group tinyproxy
-          Port ${PROXY_PORT}
-          Listen ${PROXY_IP}
-          Timeout 600
-          Allow 10.0.0.0/8
-          Allow 127.0.0.1
-          ConnectPort 443
-          ConnectPort 80
-          DisableViaHeader Yes
-          LogLevel warning
-          PidFile /run/tinyproxy/tinyproxy-mil.pid
-          EOF
-          sudo tee /etc/systemd/system/tinyproxy-mil.service >/dev/null <<EOF
-          [Unit]
-          Description=Internal HTTP proxy for Infinitum MIL OmniRoute
-          After=network.target
-          [Service]
-          ExecStart=/usr/bin/tinyproxy -d -c /etc/tinyproxy/tinyproxy-mil.conf
-          Restart=on-failure
-          RestartSec=3
-          [Install]
-          WantedBy=multi-user.target
-          EOF
-          sudo mkdir -p /run/tinyproxy
-          sudo systemctl daemon-reload
-          sudo systemctl enable --now tinyproxy-mil.service
-          sudo systemctl --no-pager --full status tinyproxy-mil.service | sed -n '1,15p'
-          # Confirm the proxy is loopback/VPC only.
-          ss -lnt | awk -v p=":${PROXY_PORT}" '$4 ~ p {print $4}' || true
+          echo "russia-web yc-user SSH via $ADMIN_HOST"
+          SSH_ADMIN=(ssh "${SSH_OPTS[@]}" "yc-user@${ADMIN_HOST}")
 
           echo "Copying initial management password (not logged)."
-          printf '%s\n' "$INITIAL_PASSWORD" | "${SSH[@]}" "umask 077; mkdir -p ~/.infinitum-secrets; chmod 700 ~/.infinitum-secrets; cat > ~/.infinitum-secrets/DASHBOARD_PASSWORD; chmod 600 ~/.infinitum-secrets/DASHBOARD_PASSWORD"
+          printf '%s\n' "$INITIAL_PASSWORD" | "${SSH_MIL[@]}" "umask 077; mkdir -p ~/.infinitum-secrets; chmod 700 ~/.infinitum-secrets; cat > ~/.infinitum-secrets/DASHBOARD_PASSWORD; chmod 600 ~/.infinitum-secrets/DASHBOARD_PASSWORD"
 
           NODE_VER=v24.11.1
           PREFIX=/tmp/mil-omniroute-prefix
@@ -100,12 +78,77 @@ jobs:
           "$PREFIX/bin/node" --version
           "$PREFIX/bin/omniroute" --version || true
 
+          echo "Installing an internal-only HTTP CONNECT proxy as yc-user..."
+          cat > /tmp/mil-http-proxy.js <<'JS'
+          const net = require("net");
+          const http = require("http");
+          const LISTEN = process.env.PROXY_IP || "127.0.0.1";
+          const PORT = Number(process.env.PROXY_PORT || 8888);
+          const allow = (ip) => {
+            const a = (ip || "").replace("::ffff:", "");
+            return a === "127.0.0.1" || a.startsWith("10.");
+          };
+          const server = http.createServer((req, res) => {
+            res.writeHead(403);
+            res.end();
+          });
+          server.on("connect", (req, sock, head) => {
+            if (!allow(req.socket.remoteAddress)) {
+              sock.end();
+              return;
+            }
+            const [host, port] = String(req.url || "").split(":");
+            if (port !== "443" && port !== "80") {
+              sock.end();
+              return;
+            }
+            const dest = net.connect({ host, port: Number(port) }, () => {
+              sock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+              if (head && head.length) dest.write(head);
+              dest.pipe(sock);
+              sock.pipe(dest);
+            });
+            dest.on("error", () => sock.end());
+            sock.on("error", () => dest.end());
+          });
+          server.listen(PORT, LISTEN, () => {
+            console.log(`proxy listening on ${LISTEN}:${PORT}`);
+          });
+          JS
+          "${SCP[@]}" /tmp/mil-http-proxy.js "$PREFIX/bin/node" "yc-user@${ADMIN_HOST}:/tmp/"
+          "${SSH_ADMIN[@]}" "PROXY_IP='$PROXY_IP' PROXY_PORT='$PROXY_PORT' bash -s" <<'ADMIN'
+          set -euo pipefail
+          mkdir -p "$HOME/mil-http-proxy"
+          mv /tmp/mil-http-proxy.js "$HOME/mil-http-proxy/proxy.js"
+          mv /tmp/node "$HOME/mil-http-proxy/node"
+          chmod 755 "$HOME/mil-http-proxy/node"
+          chmod 644 "$HOME/mil-http-proxy/proxy.js"
+          mkdir -p "$HOME/.config/systemd/user"
+          cat > "$HOME/.config/systemd/user/mil-http-proxy.service" <<EOF
+          [Unit]
+          Description=Internal HTTP proxy for Infinitum MIL OmniRoute
+          After=network.target
+          [Service]
+          Environment=PROXY_IP=${PROXY_IP}
+          Environment=PROXY_PORT=${PROXY_PORT}
+          ExecStart=${HOME}/mil-http-proxy/node ${HOME}/mil-http-proxy/proxy.js
+          Restart=always
+          RestartSec=3
+          [Install]
+          WantedBy=default.target
+          EOF
+          sudo -n loginctl enable-linger "$(whoami)"
+          systemctl --user daemon-reload
+          systemctl --user enable --now mil-http-proxy.service
+          systemctl --user --no-pager --full status mil-http-proxy.service | sed -n '1,20p'
+          ADMIN
+
           echo "Copying Node and OmniRoute to Infinitum MIL..."
           tar -C "$PREFIX" -cf /tmp/mil-omniroute-prefix.tar .
           "${SCP[@]}" /tmp/mil-omniroute-prefix.tar yc-user@10.130.0.12:/tmp/mil-omniroute-prefix.tar
           rm -f /tmp/mil-omniroute-prefix.tar
 
-          "${SSH[@]}" "PROXY_IP='$PROXY_IP' PROXY_PORT='$PROXY_PORT' bash -s" <<'REMOTE'
+          "${SSH_MIL[@]}" "PROXY_IP='$PROXY_IP' PROXY_PORT='$PROXY_PORT' bash -s" <<'REMOTE'
           set -euo pipefail
           echo "host=$(hostname) user=$(whoami)"
           sudo mkdir -p /usr/local
