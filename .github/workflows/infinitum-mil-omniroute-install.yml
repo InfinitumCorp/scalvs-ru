@@ -40,6 +40,16 @@ jobs:
           set -euo pipefail
           echo "host=$(hostname) user=$(whoami) os=$(lsb_release -ds)"
           export DEBIAN_FRONTEND=noninteractive
+          echo 'Acquire::ForceIPv4 "true";' | sudo tee /etc/apt/apt.conf.d/99force-ipv4 >/dev/null
+          # Wait out a leftover apt lock from a cancelled install.
+          for i in $(seq 1 36); do
+            if sudo fuser /var/lib/apt/lists/lock /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock >/dev/null 2>&1; then
+              echo "waiting for apt lock ($i)"
+              sleep 5
+            else
+              break
+            fi
+          done
           if ! command -v node >/dev/null 2>&1; then
             NEED_NODE=1
           else
@@ -47,17 +57,18 @@ jobs:
             node -e 'const [M,m,p]=process.versions.node.split(".").map(Number); if(!(M>22||(M===22&&(m>22||(m===22&&p>=2))))) process.exit(1)' || NEED_NODE=1
           fi
           if [ "$NEED_NODE" = 1 ]; then
-            echo "Installing Node 24 and build tools..."
-            sudo apt-get update -y
-            sudo apt-get install -y ca-certificates curl gnupg build-essential python3
-            curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
-            sudo apt-get install -y nodejs
+            echo "Installing official Node 24 x64 tarball over IPv4..."
+            NODE_VER=v24.11.1
+            curl -fsSL --ipv4 "https://nodejs.org/dist/${NODE_VER}/node-${NODE_VER}-linux-x64.tar.xz" -o /tmp/node-linux-x64.tar.xz
+            sudo tar -C /usr/local --strip-components=1 -xJf /tmp/node-linux-x64.tar.xz
+            rm -f /tmp/node-linux-x64.tar.xz
+            hash -r
           fi
           echo "node=$(node --version) npm=$(npm --version)"
 
           if ! command -v omniroute >/dev/null 2>&1; then
             echo "Installing OmniRoute globally..."
-            sudo npm install -g omniroute
+            sudo npm install -g omniroute --fetch-retry-mintimeout 20000 --fetch-retries 5
           fi
           hash -r
           echo "omniroute=$(command -v omniroute)"
