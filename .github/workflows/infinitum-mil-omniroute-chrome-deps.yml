@@ -1,0 +1,295 @@
+name: infinitum-mil-omniroute-chrome-deps
+
+# Temporary dispatch-only job: install Chromium OS libraries on Infinitum MIL
+# via apt through the russia-web HTTP proxy (sudo dropped the proxy last time),
+# then re-probe auto/best-coding and auto/coding:free.
+# Does not change deploy-yandex.yml.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install-deps-and-probe:
+    name: install chrome libs via proxy and probe
+    runs-on: [self-hosted, yandex-ru, russia-web]
+    timeout-minutes: 25
+    steps:
+      - name: Install Chromium libs through proxy and probe
+        env:
+          SSH_KEY: ${{ secrets.YANDEX_INFINITUM_SSH }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SSH_KEY:-}" ]; then
+            echo "missing required secrets"
+            exit 1
+          fi
+          umask 077
+          KEY=$(mktemp)
+          printf '%s\n' "$SSH_KEY" > "$KEY"
+          chmod 600 "$KEY"
+          cleanup() { rm -f "$KEY"; }
+          trap cleanup EXIT
+          SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
+
+          PROXY_IP=$(ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 | head -n1)
+          PROXY_PORT=8888
+          if [ -z "$PROXY_IP" ]; then
+            echo "could not detect russia-web internal IPv4"
+            exit 1
+          fi
+          echo "russia-web internal IP is $PROXY_IP"
+
+          ADMIN_HOST=""
+          for h in 127.0.0.1 10.131.0.24; do
+            if ssh "${SSH_OPTS[@]}" "yc-user@${h}" 'echo ok && sudo -n true' >/tmp/admin-ssh-test 2>&1; then
+              ADMIN_HOST="$h"
+              break
+            fi
+          done
+          if [ -z "$ADMIN_HOST" ]; then
+            echo "could not SSH as yc-user to russia-web"
+            cat /tmp/admin-ssh-test || true
+            exit 1
+          fi
+          echo "russia-web yc-user SSH via $ADMIN_HOST"
+
+          if ! ssh "${SSH_OPTS[@]}" "yc-user@${ADMIN_HOST}" 'systemctl --user is-active mil-http-proxy.service' >/dev/null 2>&1; then
+            echo "proxy is not active"
+            exit 1
+          fi
+          echo "proxy is active"
+
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 "PROXY_IP='$PROXY_IP' PROXY_PORT='$PROXY_PORT' bash -s" <<'REMOTE'
+          set -euo pipefail
+          redact() { sed -E 's/(sk-[A-Za-z0-9._-]+|Bearer [A-Za-z0-9._-]+|or-[A-Za-z0-9._-]+|omni[_-][A-Za-z0-9._-]+)/[redacted]/g'; }
+          echo "host=$(hostname) user=$(whoami)"
+          export PATH="/usr/local/bin:$PATH"
+          hash -r
+          PROXY_URL="http://${PROXY_IP}:${PROXY_PORT}"
+          echo "Using outbound proxy $PROXY_URL"
+          export http_proxy="$PROXY_URL" https_proxy="$PROXY_URL" HTTP_PROXY="$PROXY_URL" HTTPS_PROXY="$PROXY_URL"
+          export no_proxy="127.0.0.1,localhost,10.0.0.0/8" NO_PROXY="127.0.0.1,localhost,10.0.0.0/8"
+          export PLAYWRIGHT_BROWSERS_PATH="$HOME/.omniroute/packs/browser-runtime/browsers"
+          CHROME="$HOME/.omniroute/packs/browser-runtime/browsers/chromium-1255/chrome-linux64/chrome"
+
+          echo "===== pre check ====="
+          awk '/MemTotal|MemAvailable|SwapFree/ {printf "%s %s kB\n", $1, $2}' /proc/meminfo
+          df -B1 -P / | awk 'NR==1 || $6=="/"'
+          echo "ldd_missing_before"
+          ldd "$CHROME" 2>/dev/null | awk '/not found/' || true
+
+          echo "===== apt through proxy (sudo must keep proxy env) ====="
+          if ! sudo -n true; then
+            echo "sudo_not_available"
+            exit 1
+          fi
+          APT_PROXY_OPTS=(-o "Acquire::http::Proxy=${PROXY_URL}" -o "Acquire::https::Proxy=${PROXY_URL}")
+          set +e
+          sudo -n env http_proxy="$PROXY_URL" https_proxy="$PROXY_URL" HTTP_PROXY="$PROXY_URL" HTTPS_PROXY="$PROXY_URL" \
+            DEBIAN_FRONTEND=noninteractive apt-get "${APT_PROXY_OPTS[@]}" -y update >/tmp/or-apt-update.log 2>&1
+          echo "apt_update_exit=$?"
+          redact < /tmp/or-apt-update.log | tail -n 30 || true
+
+          # Official Playwright deps, with proxy preserved for sudo.
+          (cd "$HOME/.omniroute/packs/browser-runtime" && \
+            sudo -n env http_proxy="$PROXY_URL" https_proxy="$PROXY_URL" HTTP_PROXY="$PROXY_URL" HTTPS_PROXY="$PROXY_URL" \
+              DEBIAN_FRONTEND=noninteractive \
+              /usr/local/bin/npx --yes playwright install-deps chromium) >/tmp/or-pw-deps.log 2>&1
+          echo "install-deps_exit=$?"
+          redact < /tmp/or-pw-deps.log | tail -n 80 || true
+
+          # If install-deps still failed, try a focused apt install of the missing libs.
+          if ldd "$CHROME" 2>/dev/null | awk '/not found/' | grep -q .; then
+            echo "TRY_FOCUSED_APT_LIBS"
+            sudo -n env http_proxy="$PROXY_URL" https_proxy="$PROXY_URL" HTTP_PROXY="$PROXY_URL" HTTPS_PROXY="$PROXY_URL" \
+              DEBIAN_FRONTEND=noninteractive apt-get "${APT_PROXY_OPTS[@]}" -y install \
+              libatk1.0-0t64 libatk-bridge2.0-0t64 libatspi2.0-0t64 libcups2t64 libasound2t64 \
+              libgbm1 libcairo2 libpango-1.0-0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
+              libnss3 libnspr4 libxkbcommon0 libx11-xcb1 fonts-liberation \
+              >/tmp/or-apt-libs.log 2>&1
+            echo "apt_libs_exit=$?"
+            redact < /tmp/or-apt-libs.log | tail -n 60 || true
+          fi
+          set -e
+
+          echo "ldd_missing_after"
+          ldd "$CHROME" 2>/dev/null | awk '/not found/' || echo "none"
+          echo "ldd_missing_count $(ldd "$CHROME" 2>/dev/null | awk '/not found/' | wc -l)"
+
+          echo "===== chrome smoke ====="
+          set +e
+          timeout 20 "$CHROME" --headless=new --disable-gpu --dump-dom about:blank >/tmp/or-chrome-plain.out 2>/tmp/or-chrome-plain.err
+          echo "chrome_plain_exit=$?"
+          redact < /tmp/or-chrome-plain.err | tail -n 30 || true
+          timeout 20 "$CHROME" --headless=new --no-sandbox --disable-dev-shm-usage --disable-gpu --dump-dom about:blank >/tmp/or-chrome-ns.out 2>/tmp/or-chrome-ns.err
+          echo "chrome_nosandbox_exit=$?"
+          redact < /tmp/or-chrome-ns.err | tail -n 30 || true
+          set -e
+
+          PLAIN_OK=0; NS_OK=0
+          timeout 20 "$CHROME" --headless=new --disable-gpu --dump-dom about:blank >/dev/null 2>&1 && PLAIN_OK=1 || PLAIN_OK=0
+          timeout 20 "$CHROME" --headless=new --no-sandbox --disable-dev-shm-usage --disable-gpu --dump-dom about:blank >/dev/null 2>&1 && NS_OK=1 || NS_OK=0
+          echo "chrome_recheck plain=$PLAIN_OK nosandbox=$NS_OK"
+
+          if [ "$PLAIN_OK" != 1 ] && [ "$NS_OK" != 1 ]; then
+            echo "CHROME_STILL_CANNOT_LAUNCH after proxy apt"
+            echo CHROME_DEPS_STEP_DONE
+            exit 0
+          fi
+
+          if [ "$PLAIN_OK" != 1 ] && [ "$NS_OK" = 1 ]; then
+            echo "WRAPPING_CHROME with --no-sandbox --disable-dev-shm-usage"
+            WRAP="$HOME/.omniroute/packs/browser-runtime/chrome-wrapped"
+            umask 022
+            cat > "$WRAP" <<WRAP
+          #!/bin/bash
+          exec "$CHROME" --no-sandbox --disable-dev-shm-usage --disable-gpu "\$@"
+          WRAP
+            chmod 755 "$WRAP"
+            python3 - <<'PY'
+          from pathlib import Path
+          import re
+          wrap = str(Path.home() / ".omniroute/packs/browser-runtime/chrome-wrapped")
+          wanted = {
+              "OMNIROUTE_SERVER_HOST": "127.0.0.1",
+              "REQUIRE_API_KEY": "true",
+              "PLAYWRIGHT_BROWSERS_PATH": str(Path.home() / ".omniroute/packs/browser-runtime/browsers"),
+              "CLOUDFLARE_PLAYGROUND_CHROME_PATH": wrap,
+          }
+          envf = Path.home() / ".omniroute/.env"
+          lines = envf.read_text(errors="replace").splitlines() if envf.exists() else []
+          seen=set(); out=[]
+          for line in lines:
+              raw=line.strip()
+              if not raw or raw.startswith("#") or "=" not in raw:
+                  out.append(line); continue
+              key=raw.split("=",1)[0].strip()
+              if key in wanted:
+                  out.append(f"{key}={wanted[key]}"); seen.add(key)
+              else:
+                  out.append(line)
+          for k,v in wanted.items():
+              if k not in seen:
+                  out.append(f"{k}={v}")
+          envf.write_text("\n".join(out)+"\n"); envf.chmod(0o600)
+          unit = Path.home() / ".config/systemd/user/omniroute.service"
+          if unit.exists():
+              text=unit.read_text(errors="replace")
+              for key,val in wanted.items():
+                  line=f"Environment={key}={val}"
+                  pat=re.compile(rf"^Environment={re.escape(key)}=.*$", re.M)
+                  if pat.search(text):
+                      text=pat.sub(line, text)
+                  else:
+                      text=text.replace("[Service]", "[Service]\n"+line, 1)
+              unit.write_text(text)
+              print("wrapper_env_updated yes")
+          PY
+          else:
+            echo "chrome_launches_without_wrapper"
+          fi
+
+          echo "===== restart OmniRoute ====="
+          /usr/local/bin/omniroute stop || true
+          systemctl --user daemon-reload || true
+          systemctl --user stop omniroute.service || true
+          sleep 2
+          systemctl --user start omniroute.service || /usr/local/bin/omniroute serve --headless --port 20128 --daemon || true
+          ok=0
+          for i in $(seq 1 30); do
+            if curl -sf --max-time 3 http://127.0.0.1:20128/api/monitoring/health >/dev/null 2>&1; then
+              echo "health ok after restart (${i})"
+              ok=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$ok" != 1 ]; then
+            echo "HEALTH FAILED"
+            exit 1
+          fi
+          ss -ltn | awk 'NR==1 || /:20128/'
+          if ss -ltn | awk '$4 ~ /:20128$/ && $4 !~ /^127\.0\.0\.1:|^\[::1\]:/ {found=1} END{exit !found}'; then
+            echo "BIND_NOT_LOOPBACK"
+            exit 1
+          fi
+          curl -sS --max-time 5 http://127.0.0.1:20128/api/monitoring/health; echo
+
+          if [ ! -s ~/.infinitum-secrets/OMNIROUTE_API_KEY ]; then
+            echo "KEY_MISSING"
+            exit 1
+          fi
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, json, urllib.request, urllib.error, time, re
+
+          def redact_text(s):
+              return re.sub(r"(sk-[A-Za-z0-9._-]+|Bearer [A-Za-z0-9._-]+|or-[A-Za-z0-9._-]+|omni[_-][A-Za-z0-9._-]+)", "[redacted]", s or "")
+
+          key = Path.home().joinpath(".infinitum-secrets/OMNIROUTE_API_KEY").read_text().strip()
+          headers = {"Content-Type":"application/json","Accept":"application/json","Authorization":"Bearer "+key}
+
+          def post(model):
+              body={"model":model,"messages":[{"role":"user","content":"Reply with the single word pong."}],"max_tokens":32,"temperature":0}
+              req=urllib.request.Request("http://127.0.0.1:20128/v1/chat/completions", data=json.dumps(body).encode(), headers=headers, method="POST")
+              t0=time.time()
+              try:
+                  with urllib.request.urlopen(req, timeout=180) as resp:
+                      raw,hdrs,status=resp.read(),dict(resp.headers),resp.status
+              except urllib.error.HTTPError as e:
+                  raw,hdrs,status=e.read(),dict(e.headers),e.code
+              except Exception as e:
+                  return {"model_requested":model,"error":type(e).__name__,"error_msg":redact_text(str(e))[:400]}
+              elapsed=round(time.time()-t0,2)
+              try:
+                  payload=json.loads(raw.decode("utf-8","replace") or "{}")
+              except Exception:
+                  payload=None
+              snippet=""; used=None
+              if isinstance(payload, dict):
+                  used=payload.get("model")
+                  choices=payload.get("choices") or []
+                  if choices and isinstance(choices[0], dict):
+                      msg=choices[0].get("message") or {}
+                      snippet=msg.get("content") or choices[0].get("text") or ""
+              interesting={}
+              for hk,hv in hdrs.items():
+                  l=hk.lower()
+                  if l.startswith("x-omniroute") or l in ("x-request-id","x-model","x-provider"):
+                      interesting[hk]=redact_text(str(hv))[:500]
+              err=None
+              if isinstance(payload, dict):
+                  err=payload.get("error")
+                  if isinstance(err, dict):
+                      err={k: redact_text(str(err.get(k)))[:500] for k in list(err)[:8]}
+                  elif err is not None:
+                      err=redact_text(str(err))[:500]
+              return {"model_requested":model,"http_status":status,"elapsed_s":elapsed,"model_used":used,"headers":interesting,"snippet":redact_text(str(snippet))[:240],"error":err}
+
+          results=[]; success=None
+          for model in ("auto/best-coding","auto/coding:free","cfp/zai-org/glm-4.7-flash"):
+              print("PROBE_START", model, flush=True)
+              result=post(model)
+              results.append(result)
+              print("PROBE_RESULT", json.dumps(result, ensure_ascii=False), flush=True)
+              if result.get("http_status")==200 and result.get("snippet"):
+                  success=result
+                  break
+          if success:
+              print("PROBE_SUCCESS", json.dumps(success, ensure_ascii=False))
+          else:
+              print("PROBE_FAILED")
+          PY
+
+          echo "===== logs after probe (grep, sanitized) ====="
+          journalctl --user -u omniroute.service --since "15 minutes ago" --no-pager -n 200 2>/dev/null | redact | grep -Ei "playwright|chromium|chrome|playground|cloudflare|cfp|sandbox|executable|browser session|Attention Required|fingerprint|not found|Failed to launch" || true
+          if [ -f "$HOME/.omniroute/logs/application/app.log" ]; then
+            grep -Ei "playwright|chromium|chrome|playground|cloudflare|cfp|sandbox|executable|browser session|Attention Required|fingerprint|not found|Failed to launch" "$HOME/.omniroute/logs/application/app.log" | tail -n 80 | redact || true
+          fi
+          awk '/MemTotal|MemAvailable|SwapFree/ {printf "%s %s kB\n", $1, $2}' /proc/meminfo
+          df -B1 -P / | awk 'NR==1 || $6=="/"'
+          ss -ltn | awk 'NR==1 || /:20128/'
+          echo CHROME_DEPS_STEP_DONE
+          REMOTE
