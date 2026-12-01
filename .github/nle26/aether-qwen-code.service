@@ -1,0 +1,19 @@
+[Unit]
+Description=NLE-26 Qwen Code Aether build loop
+After=omniroute.service default.target
+Wants=omniroute.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/yc-user/aether-build/aether
+ExecStart=/home/yc-user/aether-build/bin/qwen-loop.sh
+Restart=always
+RestartSec=15
+KillMode=mixed
+TimeoutStopSec=30
+Environment=HOME=/home/yc-user
+Environment=CI=true
+Environment=CARGO_BUILD_JOBS=1
+
+[Install]
+WantedBy=default.target

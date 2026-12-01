@@ -1,0 +1,92 @@
+name: infinitum-mil-aether-nle26-start
+
+# Temporary dispatch-only job: install Qwen Code on Infinitum MIL, point it at
+# local OmniRoute (auto/best-coding), clone Aether/FabriC, start a nonstop
+# unattended build loop. Does not change deploy-yandex.yml. Does not open ports.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  start-nle26:
+    name: bootstrap Qwen Code and start Aether loop
+    runs-on: [self-hosted, yandex-ru, russia-web]
+    timeout-minutes: 45
+    steps:
+      - name: Checkout temporary NLE-26 scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/nle26
+          sparse-checkout-cone-mode: true
+      - name: Stage tools, copy to MIL, bootstrap
+        env:
+          SSH_KEY: ${{ secrets.YANDEX_INFINITUM_SSH }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SSH_KEY:-}" ]; then echo "missing required secrets"; exit 1; fi
+          umask 077
+          KEY=$(mktemp)
+          printf '%s\n' "$SSH_KEY" > "$KEY"
+          chmod 600 "$KEY"
+          cleanup() { rm -f "$KEY"; }
+          trap cleanup EXIT
+          SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
+
+          STAGE=/tmp/nle26-stage
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          SCRIPT_SRC="$GITHUB_WORKSPACE/.github/nle26"
+          if [ ! -d "$SCRIPT_SRC" ]; then
+            # scripts are next to this file in the repo
+            SCRIPT_SRC="$GITHUB_WORKSPACE/.github/workflows/nle26"
+          fi
+          # Files committed under .github/nle26/
+          cp -a "$GITHUB_WORKSPACE/.github/nle26/." "$STAGE/"
+          chmod 700 "$STAGE/bootstrap.sh" "$STAGE/qwen-env.sh" "$STAGE/qwen-loop.sh"
+
+          echo "---- stage node 22 tarball if needed ----"
+          # Download on russia-web (no apt proxy). Used only if MIL node < 22.
+          NODE_INDEX="https://nodejs.org/dist/latest-v22.x/"
+          NODE_FILE=$(curl -fsSL --retry 3 --max-time 30 "$NODE_INDEX" | grep -oE 'node-v22\.[0-9]+\.[0-9]+-linux-x64\.tar\.xz' | head -1 || true)
+          if [ -n "$NODE_FILE" ]; then
+            echo "GET $NODE_INDEX$NODE_FILE"
+            curl -fL --retry 3 --connect-timeout 20 --max-time 180 -o "$STAGE/$NODE_FILE" "$NODE_INDEX$NODE_FILE"
+            ls -lh "$STAGE/$NODE_FILE"
+          else
+            echo "WARN: could not resolve Node 22 tarball name; MIL bootstrap will require an existing Node >=22"
+          fi
+
+          echo "---- stage rustup-init ----"
+          curl -fL --retry 3 --connect-timeout 20 --max-time 120 \
+            -o "$STAGE/rustup-init" \
+            https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init \
+            || echo "WARN: rustup-init download failed; MIL may fetch rustup itself"
+          if [ -f "$STAGE/rustup-init" ]; then chmod 755 "$STAGE/rustup-init"; fi
+
+          echo "---- optional: npm pack qwen-code prefix if node is present ----"
+          if command -v npm >/dev/null 2>&1; then
+            NODE_MAJ=$(node -v | sed -E 's/^v([0-9]+).*/\1/')
+            echo "runner_node=$(node -v)"
+            if [ "${NODE_MAJ:-0}" -ge 22 ]; then
+              mkdir -p /tmp/nle26-npm-prefix
+              npm install --prefix /tmp/nle26-npm-prefix @qwen-code/qwen-code@latest --no-fund --no-audit
+              mkdir -p "$STAGE/npm-prefix"
+              # npm --prefix puts bins in /tmp/nle26-npm-prefix/{bin,lib}
+              cp -a /tmp/nle26-npm-prefix/. "$STAGE/npm-prefix/"
+            fi
+          else
+            echo "runner has no npm; MIL will npm install itself"
+          fi
+
+          echo "---- copy stage to MIL ----"
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'rm -rf /tmp/mil-nle26-stage && mkdir -p /tmp/mil-nle26-stage /home/yc-user/aether-build'
+          # Do not copy huge rustup if we want, but node tarball + npm prefix is intended
+          scp -q "${SSH_OPTS[@]}" -r "$STAGE"/. yc-user@10.130.0.12:/tmp/mil-nle26-stage/
+          echo "stage copied; running bootstrap"
+          # Run bootstrap; keep SSH alive for rustup/npm/clones
+          ssh "${SSH_OPTS[@]}" -o ServerAliveInterval=15 -o ServerAliveCountMax=40 \
+            yc-user@10.130.0.12 'NLE26_STAGE=/tmp/mil-nle26-stage bash /tmp/mil-nle26-stage/bootstrap.sh'
+          echo "BOOTSTRAP_JOB_DONE"

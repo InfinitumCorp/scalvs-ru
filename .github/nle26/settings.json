@@ -1,0 +1,31 @@
+{
+  "$version": 4,
+  "ui": {
+    "autoModeAcknowledged": true
+  },
+  "security": {
+    "auth": {
+      "selectedType": "openai"
+    }
+  },
+  "general": {
+    "enableAutoUpdate": false
+  },
+  "tools": {
+    "approvalMode": "yolo"
+  },
+  "modelProviders": {
+    "openai": [
+      {
+        "id": "auto/best-coding",
+        "name": "OmniRoute auto/best-coding",
+        "baseUrl": "http://127.0.0.1:20128/v1",
+        "envKey": "OMNIROUTE_API_KEY",
+        "wireApi": "chat-completions"
+      }
+    ]
+  },
+  "model": {
+    "name": "auto/best-coding"
+  }
+}
