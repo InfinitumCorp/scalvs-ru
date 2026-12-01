@@ -1,0 +1,142 @@
+name: infinitum-mil-omniroute-install
+
+# Temporary dispatch-only job to install OmniRoute on Infinitum MIL
+# from the existing russia-web runner. Do not trigger on pull_request.
+# Does not change the SCALVS site or the Yandex deploy workflow.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    name: install OmniRoute on infinitum-mil
+    runs-on: [self-hosted, yandex-ru, russia-web]
+    timeout-minutes: 30
+    steps:
+      - name: Install Node, OmniRoute, autostart, and probe
+        env:
+          SSH_KEY: ${{ secrets.YANDEX_INFINITUM_SSH }}
+          INITIAL_PASSWORD: ${{ secrets.OMNIROUTE_INITIAL_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SSH_KEY:-}" ] || [ -z "${INITIAL_PASSWORD:-}" ]; then
+            echo "missing required secrets"
+            exit 1
+          fi
+          umask 077
+          KEY=$(mktemp)
+          printf '%s\n' "$SSH_KEY" > "$KEY"
+          chmod 600 "$KEY"
+          cleanup() { rm -f "$KEY"; }
+          trap cleanup EXIT
+          SSH=(ssh -i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 yc-user@10.130.0.12)
+
+          echo "Copying initial management password (not logged)."
+          "${SSH[@]}" "umask 077; mkdir -p ~/.infinitum-secrets; chmod 700 ~/.infinitum-secrets; cat > ~/.infinitum-secrets/DASHBOARD_PASSWORD; chmod 600 ~/.infinitum-secrets/DASHBOARD_PASSWORD" <<EOF
+          ${INITIAL_PASSWORD}
+          EOF
+
+          "${SSH[@]}" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          echo "host=$(hostname) user=$(whoami) os=$(lsb_release -ds)"
+          export DEBIAN_FRONTEND=noninteractive
+          if ! command -v node >/dev/null 2>&1; then
+            NEED_NODE=1
+          else
+            NEED_NODE=0
+            node -e 'const [M,m,p]=process.versions.node.split(".").map(Number); if(!(M>22||(M===22&&(m>22||(m===22&&p>=2))))) process.exit(1)' || NEED_NODE=1
+          fi
+          if [ "$NEED_NODE" = 1 ]; then
+            echo "Installing Node 24 and build tools..."
+            sudo apt-get update -y
+            sudo apt-get install -y ca-certificates curl gnupg build-essential python3
+            curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
+            sudo apt-get install -y nodejs
+          fi
+          echo "node=$(node --version) npm=$(npm --version)"
+
+          if ! command -v omniroute >/dev/null 2>&1; then
+            echo "Installing OmniRoute globally..."
+            sudo npm install -g omniroute
+          fi
+          hash -r
+          echo "omniroute=$(command -v omniroute)"
+          omniroute --version || true
+
+          # Bind to loopback only; do not expose 20128.
+          if curl -sf --max-time 5 http://127.0.0.1:20128/api/monitoring/health >/dev/null 2>&1; then
+            echo "OmniRoute already healthy on 127.0.0.1:20128"
+          else
+            echo "Starting OmniRoute headless for first boot..."
+            INITIAL_PASSWORD="$(cat ~/.infinitum-secrets/DASHBOARD_PASSWORD)"
+            export INITIAL_PASSWORD
+            export OMNIROUTE_HEADLESS=1
+            omniroute serve --headless --port 20128 --daemon
+            for i in $(seq 1 60); do
+              if curl -sf --max-time 3 http://127.0.0.1:20128/api/monitoring/health >/dev/null 2>&1; then
+                echo "health ok after ${i}s"
+                break
+              fi
+              sleep 2
+            done
+            unset INITIAL_PASSWORD
+          fi
+
+          if ! curl -sf --max-time 5 http://127.0.0.1:20128/api/monitoring/health >/dev/null 2>&1; then
+            echo "HEALTH FAILED"
+            # last 80 lines of any local log, no secrets
+            journalctl --user -u omniroute -n 40 --no-pager 2>/dev/null || true
+            ls -la ~/.omniroute 2>/dev/null || true
+            exit 1
+          fi
+
+          echo "Enabling autostart (systemd user, linger)..."
+          omniroute autostart enable || true
+          # Prefer headless in the unit if one was written
+          UNIT="$HOME/.config/systemd/user/omniroute.service"
+          if [ -f "$UNIT" ]; then
+            if ! grep -q -- '--headless' "$UNIT"; then
+              sed -i 's#omniroute serve#omniroute serve --headless --port 20128#; t; s#ExecStart=.*omniroute#& serve --headless --port 20128#' "$UNIT" || true
+            fi
+            if ! grep -q OMNIROUTE_HEADLESS "$UNIT"; then
+              sed -i '/\[Service\]/a Environment=OMNIROUTE_HEADLESS=1' "$UNIT" || true
+            fi
+            systemctl --user daemon-reload || true
+          fi
+          loginctl enable-linger "$(whoami)" || true
+          omniroute autostart status || true
+          omniroute status || true
+
+          echo "===== providers matching qwen/alibaba ====="
+          omniroute providers available --search qwen 2>&1 | sed -E 's/(sk-[A-Za-z0-9_-]+|Bearer [A-Za-z0-9._-]+)/[redacted]/g' || true
+          omniroute providers available --search alibaba 2>&1 | sed -E 's/(sk-[A-Za-z0-9_-]+|Bearer [A-Za-z0-9._-]+)/[redacted]/g' || true
+          echo "===== configured providers ====="
+          omniroute providers list 2>&1 | sed -E 's/(sk-[A-Za-z0-9_-]+|Bearer [A-Za-z0-9._-]+)/[redacted]/g' || true
+          echo "===== health body ====="
+          curl -sS --max-time 5 http://127.0.0.1:20128/api/monitoring/health || true
+          echo
+          echo "===== /v1/models (status only if unauthorized) ====="
+          code=$(curl -sS -o /tmp/models.json -w '%{http_code}' --max-time 8 http://127.0.0.1:20128/v1/models || echo fail)
+          echo "GET /v1/models HTTP $code"
+          if [ -f /tmp/models.json ]; then
+            python3 - <<'PY' || true
+          import json
+          try:
+              data=json.load(open("/tmp/models.json"))
+              ids=[]
+              if isinstance(data, dict) and "data" in data:
+                  ids=[m.get("id") for m in data["data"] if isinstance(m, dict)]
+              elif isinstance(data, dict) and "error" in data:
+                  print("error_type", type(data["error"]).__name__)
+              print("model_count", len(ids))
+              for i in ids[:40]:
+                  print("model", i)
+          except Exception as e:
+              print("models_parse", type(e).__name__)
+          PY
+            rm -f /tmp/models.json
+          fi
+          echo INSTALL_STEP_DONE
+          REMOTE
