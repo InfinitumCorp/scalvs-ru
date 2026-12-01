@@ -16,6 +16,69 @@ UPSTREAM = "http://127.0.0.1:20128"
 HOST = "127.0.0.1"
 PORT = 20129
 TIMEOUT = 300
+# Cloudflare Playground rejects prompts over 6000 characters. Keep a margin.
+CFP_MAX_CHARS = 5500
+
+
+def _message_text(msg: dict) -> str:
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                parts.append(str(part.get("text") or ""))
+        return "\n".join(p for p in parts if p)
+    return ""
+
+
+def compact_messages(messages: list) -> tuple[list, dict]:
+    """Keep only user/assistant text that fits CFP_MAX_CHARS, newest first."""
+    usable = []
+    skipped = 0
+    for msg in messages:
+        role = msg.get("role")
+        if role not in ("user", "assistant"):
+            skipped += 1
+            continue
+        text = _message_text(msg)
+        if not text:
+            skipped += 1
+            continue
+        usable.append({"role": role, "content": text, "chars": len(text)})
+    sizes = [{"role": m["role"], "chars": m["chars"]} for m in usable]
+    total = sum(m["chars"] for m in usable)
+    kept_rev = []
+    budget = CFP_MAX_CHARS
+    for msg in reversed(usable):
+        if not kept_rev:
+            # Always keep the latest message, truncated from the front if needed.
+            text = msg["content"]
+            if len(text) > budget:
+                text = "\n...[truncated to fit Cloudflare Playground 6000-char cap]...\n" + text[-(budget - 80):]
+            kept_rev.append({"role": msg["role"], "content": text})
+            budget -= len(_message_text(kept_rev[-1]))
+            continue
+        if len(msg["content"]) + 1 <= budget:
+            kept_rev.append({"role": msg["role"], "content": msg["content"]})
+            budget -= len(msg["content"]) + 1
+        else:
+            skipped += 1
+    kept = list(reversed(kept_rev))
+    info = {
+        "in_messages": len(messages),
+        "usable": len(usable),
+        "kept": len(kept),
+        "skipped": skipped,
+        "in_chars": total,
+        "out_chars": sum(len(_message_text(m)) for m in kept),
+        "sizes": sizes[:12],
+    }
+    return kept, info
+
 
 
 def sse_pack(obj: dict) -> bytes:
@@ -77,6 +140,13 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(payload, dict) and payload.get("stream") is True:
                 payload["stream"] = False
                 payload.pop("stream_options", None)
+                if isinstance(payload.get("messages"), list):
+                    kept, info = compact_messages(payload["messages"])
+                    payload["messages"] = kept
+                    # tools are not implemented on CFP v1 and inflate some paths; drop them
+                    payload.pop("tools", None)
+                    payload.pop("tool_choice", None)
+                    sys.stderr.write("proxy compact %s\n" % json.dumps(info, ensure_ascii=False))
                 out_body = json.dumps(payload).encode("utf-8")
                 want_sse = True
                 headers["Content-Type"] = "application/json"

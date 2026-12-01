@@ -1,0 +1,160 @@
+name: infinitum-mil-aether-nle26-compact-prompt
+
+# Temporary dispatch-only: update the loopback proxy to compact prompts
+# under Cloudflare Playground's 6000-character cap, confirm a long
+# coding-style streamed completion, and resume the Qwen Code loop.
+# Does not change deploy-yandex.yml, OmniRoute bind, or the Chrome wrapper.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compact-and-resume:
+    name: compact CFP prompts and resume loop
+    runs-on: [self-hosted, yandex-ru, russia-web]
+    timeout-minutes: 20
+    steps:
+      - name: Checkout NLE-26 scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/nle26
+          sparse-checkout-cone-mode: true
+      - name: Copy, confirm, resume
+        env:
+          SSH_KEY: ${{ secrets.YANDEX_INFINITUM_SSH }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SSH_KEY:-}" ]; then echo "missing required secrets"; exit 1; fi
+          umask 077
+          KEY=$(mktemp)
+          printf '%s\n' "$SSH_KEY" > "$KEY"
+          chmod 600 "$KEY"
+          cleanup() { rm -f "$KEY"; }
+          trap cleanup EXIT
+          SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=40)
+          STAGE=/tmp/nle26-compact-stage
+          rm -rf "$STAGE"; mkdir -p "$STAGE"
+          cp -a "$GITHUB_WORKSPACE/.github/nle26/." "$STAGE/"
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'mkdir -p /tmp/mil-nle26-stage /home/yc-user/aether-build/bin'
+          scp -q "${SSH_OPTS[@]}" "$STAGE/cfp-nonstream-proxy.py" "$STAGE/qwen-env.sh" "$STAGE/qwen-loop.sh" "$STAGE/settings.json" \
+            yc-user@10.130.0.12:/tmp/mil-nle26-stage/
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'bash -s' << 'REMOTE'
+          set -euo pipefail
+          umask 077
+          export PATH="$HOME/.npm-global/bin:$HOME/.local/node/bin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+          ROOT=/home/yc-user/aether-build
+          ts() { date "+%Y-%m-%d %H:%M:%S Europe/Moscow"; }
+          echo "COMPACT_START $(ts)"
+          systemctl --user stop aether-qwen-code.service || true
+          cp -a /tmp/mil-nle26-stage/cfp-nonstream-proxy.py "$ROOT/bin/cfp-nonstream-proxy.py"
+          chmod 755 "$ROOT/bin/cfp-nonstream-proxy.py"
+          cp -a /tmp/mil-nle26-stage/qwen-env.sh "$ROOT/bin/qwen-env.sh"
+          cp -a /tmp/mil-nle26-stage/qwen-loop.sh "$ROOT/bin/qwen-loop.sh"
+          chmod 700 "$ROOT/bin/qwen-env.sh" "$ROOT/bin/qwen-loop.sh"
+          cp -a /tmp/mil-nle26-stage/settings.json "$HOME/.qwen/settings.json"
+          chmod 600 "$HOME/.qwen/settings.json"
+          systemctl --user restart cfp-nonstream-proxy.service
+          sleep 1
+          systemctl --user is-active cfp-nonstream-proxy.service
+          ss -ltn | grep -E "20128|20129"
+          if ! ss -ltn | grep -q "127.0.0.1:20129"; then echo "ERROR proxy bind"; exit 26; fi
+          if ss -ltn | grep -E "0.0.0.0:20129|:::20129" | grep -v 127.0.0.1; then echo "ERROR exposed"; exit 21; fi
+          # shellcheck disable=SC1091
+          source "$ROOT/bin/qwen-env.sh"
+          omniroute resilience reset --provider cloudflare-playground --all-cooldowns --yes 2>&1 | tail -6 || true
+          python3 - << 'PY'
+          import json, os, time, urllib.request, urllib.error, sys
+          key=os.environ.get("OPENAI_API_KEY") or ""
+          if not key:
+              print("ERROR empty key"); sys.exit(24)
+          # Oversized user context (>6000 chars) plus a short coding ask, matching Qwen's shape.
+          padding = ("Repository context, file lists, and agent memory. " * 200)
+          user = padding + "\n\nTASK: Write a complete Rust function rust_clamp(x: i32, lo: i32, hi: i32) -> i32 with a one-line docstring and three #[test] tests. Return only Rust source."
+          print(f"oversized_user_chars={len(user)}")
+          body={
+            "model":"cfp/moonshotai/kimi-k2.6",
+            "messages":[
+              {"role":"system","content":"You are a coding assistant. " * 100},
+              {"role":"user","content":user},
+            ],
+            "max_tokens":800,
+            "stream":True,
+            "stream_options":{"include_usage":True},
+            "temperature":0.2,
+            "tools":[{"type":"function","function":{"name":"read_file","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}],
+          }
+          def call(url, name):
+              req=urllib.request.Request(url,data=json.dumps(body).encode(),headers={
+                  "Authorization":f"Bearer {key}","Content-Type":"application/json","Accept":"text/event-stream"
+              },method="POST")
+              t0=time.time()
+              try:
+                  resp=urllib.request.urlopen(req, timeout=180)
+                  raw=resp.read().decode(); http=resp.status
+              except urllib.error.HTTPError as e:
+                  raw=(e.read() or b"").decode(); http=e.code
+              elapsed=round(time.time()-t0,2)
+              useful=0; done=False; texts=[]; model=None; errors=[]; errtxt=""
+              if not raw.startswith("data:") and raw.strip().startswith("{"):
+                  try:
+                      obj=json.loads(raw)
+                      errors.append(obj.get("error") or obj)
+                      errtxt=str(obj.get("error") or "")[:300]
+                  except Exception:
+                      errtxt=raw[:300]
+              for block in raw.split("\n\n"):
+                  data="\n".join(ln[5:].lstrip() for ln in block.splitlines() if ln.startswith("data:"))
+                  if not data: continue
+                  useful+=1
+                  if data.strip()=="[DONE]":
+                      done=True; continue
+                  try:
+                      obj=json.loads(data)
+                  except Exception:
+                      continue
+                  model=obj.get("model") or model
+                  if obj.get("error"): errors.append(obj["error"])
+                  try:
+                      texts.append((obj["choices"][0].get("delta") or {}).get("content") or "")
+                  except Exception:
+                      pass
+              text="".join(texts)
+              out={"name":name,"http_status":http,"elapsed_s":elapsed,"model":model,
+                   "sse_useful":useful,"sse_done":done,"text_len":len(text),
+                   "snippet":" ".join(text.split())[:240],"errors":errors[:2],"errtxt":errtxt}
+              print("CASE "+json.dumps(out, ensure_ascii=False)[:2000])
+              return out
+          # Direct should fail or 502 prompt too long; proxy should succeed
+          d=call("http://127.0.0.1:20128/v1/chat/completions","oversized_direct")
+          p=call("http://127.0.0.1:20129/v1/chat/completions","oversized_proxy")
+          if p.get("http_status")==200 and p.get("text_len",0)>=40 and p.get("sse_done") and not p.get("errors"):
+              print("CONFIRM_OK")
+          else:
+              print("CONFIRM_FAILED")
+              sys.exit(25)
+          PY
+          echo "---- proxy journal (no secrets) ----"
+          journalctl --user -u cfp-nonstream-proxy --since "5 min ago" --no-pager 2>/dev/null | tail -n 20 || true
+          systemctl --user reset-failed aether-qwen-code.service 2>/dev/null || true
+          systemctl --user restart aether-qwen-code.service
+          sleep 3
+          echo "SERVICE_STARTED=$(systemctl --user is-active aether-qwen-code.service)"
+          echo "---- wait 100s ----"
+          sleep 100
+          systemctl --user status aether-qwen-code.service --no-pager -l | head -16
+          echo "---- qwen-loop.log tail ----"
+          sed -E "s/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g" "$ROOT/logs/qwen-loop.log" | tail -n 25
+          echo "---- STATUS.md ----"
+          if [ -f "$ROOT/state/STATUS.md" ]; then cat "$ROOT/state/STATUS.md"; else echo "STATUS.md not yet written"; fi
+          git -C "$ROOT/aether" status -sb
+          # any cargo target starting?
+          pgrep -af "cargo |rustc |qwen " | sed -E "s/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g" | cut -c1-250 || true
+          awk "/MemTotal:|MemAvailable:|SwapFree:/ {print}" /proc/meminfo
+          df -hT /
+          ss -ltn | grep -E "20128|20129"
+          echo "COMPACT_DONE $(ts)"
+          REMOTE
+          echo "COMPACT_JOB_DONE"

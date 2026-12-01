@@ -63,19 +63,6 @@ if [ -z "$QWEN_BIN" ]; then
   exit 1
 fi
 
-INCLUDE_DIRS=()
-for d in "$ROOT/fabric" "$ROOT/hrvst" "$ROOT/eidetic"; do
-  if [ -d "$d" ]; then
-    INCLUDE_DIRS+=("$d")
-  fi
-done
-INCLUDE_ARG=()
-if [ ${#INCLUDE_DIRS[@]} -gt 0 ]; then
-  IFS=','
-  INCLUDE_ARG=(--include-directories "${INCLUDE_DIRS[*]}")
-  unset IFS
-fi
-
 turn=0
 while true; do
   turn=$((turn + 1))
@@ -99,7 +86,7 @@ while true; do
       --openai-base-url "http://127.0.0.1:20129/v1" \
       --model cfp/moonshotai/kimi-k2.6 \
       --approval-mode yolo \
-      "${INCLUDE_ARG[@]}" \
+     
       --prompt "Read /home/yc-user/aether-build/briefs/NLE-26.md and /home/yc-user/aether-build/state/STATUS.md if it exists, then execute that brief. Start with priority 1: cd /home/yc-user/aether-build/aether/core && cargo test (CARGO_BUILD_JOBS=1). Do not wait for a human. Do not print secrets. Update STATUS.md with Europe/Moscow timestamps."
     rc=$?
     echo "FIRST_TURN_EXIT=$rc $(ts)"
@@ -114,7 +101,7 @@ while true; do
       --model cfp/moonshotai/kimi-k2.6 \
       --approval-mode yolo \
       --continue \
-      "${INCLUDE_ARG[@]}" \
+     
       --prompt "Continue NLE-26 from /home/yc-user/aether-build/briefs/NLE-26.md and /home/yc-user/aether-build/state/STATUS.md. Resume the next unblocked priority item. Do not wait for a human. Do not print secrets. Update STATUS.md with Europe/Moscow timestamps when you start and when you finish this turn. If priority 1 tests are not done, do those first."
     rc=$?
     echo "CONTINUE_TURN_EXIT=$rc $(ts)"
