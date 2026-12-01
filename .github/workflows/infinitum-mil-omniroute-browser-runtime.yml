@@ -1,0 +1,467 @@
+name: infinitum-mil-omniroute-browser-runtime
+
+# Temporary dispatch-only job to install OmniRoute's browser runtime on
+# Infinitum MIL and re-probe auto/best-coding and auto/coding:free.
+# Do not trigger on pull_request. Does not change deploy-yandex.yml.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install-and-probe:
+    name: install browser runtime and probe free coding
+    runs-on: [self-hosted, yandex-ru, russia-web]
+    timeout-minutes: 30
+    steps:
+      - name: Install browser runtime on MIL and probe
+        env:
+          SSH_KEY: ${{ secrets.YANDEX_INFINITUM_SSH }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SSH_KEY:-}" ]; then
+            echo "missing required secrets"
+            exit 1
+          fi
+          umask 077
+          KEY=$(mktemp)
+          printf '%s\n' "$SSH_KEY" > "$KEY"
+          chmod 600 "$KEY"
+          cleanup() { rm -f "$KEY"; }
+          trap cleanup EXIT
+          SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
+
+          PROXY_IP=$(ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 | head -n1)
+          PROXY_PORT=8888
+          if [ -z "$PROXY_IP" ]; then
+            echo "could not detect russia-web internal IPv4"
+            exit 1
+          fi
+          echo "russia-web internal IP is $PROXY_IP"
+
+          ADMIN_HOST=""
+          for h in 127.0.0.1 10.131.0.24; do
+            if ssh "${SSH_OPTS[@]}" "yc-user@${h}" 'echo ok && sudo -n true' >/tmp/admin-ssh-test 2>&1; then
+              ADMIN_HOST="$h"
+              break
+            fi
+          done
+          if [ -z "$ADMIN_HOST" ]; then
+            echo "could not SSH as yc-user to russia-web"
+            cat /tmp/admin-ssh-test || true
+            exit 1
+          fi
+          echo "russia-web yc-user SSH via $ADMIN_HOST"
+
+          if ! ssh "${SSH_OPTS[@]}" "yc-user@${ADMIN_HOST}" 'systemctl --user is-active mil-http-proxy.service' >/dev/null 2>&1; then
+            echo "proxy is not active"
+            ssh "${SSH_OPTS[@]}" "yc-user@${ADMIN_HOST}" 'systemctl --user --no-pager --full status mil-http-proxy.service' || true
+            exit 1
+          fi
+          echo "proxy is active"
+
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 "PROXY_IP='$PROXY_IP' PROXY_PORT='$PROXY_PORT' bash -s" <<'REMOTE'
+          set -euo pipefail
+          redact() { sed -E 's/(sk-[A-Za-z0-9._-]+|Bearer [A-Za-z0-9._-]+|or-[A-Za-z0-9._-]+|omni[_-][A-Za-z0-9._-]+|-----BEGIN[^-]+-----|-----END[^-]+-----)/[redacted]/g'; }
+          echo "host=$(hostname) user=$(whoami)"
+          export PATH="/usr/local/bin:$PATH"
+          hash -r
+          test -x /usr/local/bin/omniroute
+          echo "omniroute=$(command -v omniroute) $(omniroute --version 2>/dev/null | redact || true)"
+
+          PROXY_URL="http://${PROXY_IP}:${PROXY_PORT}"
+          echo "Using outbound proxy $PROXY_URL"
+          export http_proxy="$PROXY_URL" https_proxy="$PROXY_URL" HTTP_PROXY="$PROXY_URL" HTTPS_PROXY="$PROXY_URL"
+          export no_proxy="127.0.0.1,localhost,10.0.0.0/8" NO_PROXY="127.0.0.1,localhost,10.0.0.0/8"
+
+          echo "===== resource check ====="
+          echo "--- /proc/meminfo ---"
+          awk '/MemTotal|MemFree|MemAvailable|Buffers|Cached|SwapTotal|SwapFree|AnonPages|Committed_AS/ {printf "%s %s kB\n", $1, $2}' /proc/meminfo
+          echo "--- free ---"
+          free -b
+          free -h
+          echo "--- disk ---"
+          df -B1 -P / /home /usr /tmp /var 2>/dev/null | awk 'NR==1 || $6=="/" || $6=="/home" || $6=="/usr" || $6=="/tmp" || $6=="/var"'
+          df -h -P / /home /usr /tmp /var 2>/dev/null | awk 'NR==1 || $6=="/" || $6=="/home" || $6=="/usr" || $6=="/tmp" || $6=="/var"'
+          echo "--- process RSS (node/omniroute/chrome) ---"
+          ps -eo rss,comm,args --no-headers | awk 'tolower($0) ~ /omniroute|node|chrom|playwright/ {printf "rss_kib=%s comm=%s\n", $1, $2}' | head -20
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          mem = {}
+          for line in Path("/proc/meminfo").read_text().splitlines():
+              parts = line.split()
+              if len(parts) >= 2:
+                  mem[parts[0].rstrip(":")] = int(parts[1])  # kB
+
+          def avail_bytes(mount):
+              import os
+              st = os.statvfs(mount)
+              return st.f_bavail * st.f_frsize
+
+          mem_avail_kb = mem.get("MemAvailable", mem.get("MemFree", 0))
+          mem_total_kb = mem.get("MemTotal", 0)
+          swap_free_kb = mem.get("SwapFree", 0)
+          disk_root = avail_bytes("/")
+          disk_home = avail_bytes("/home") if Path("/home").exists() else disk_root
+
+          # Chromium browser cache is typically 250–400 MiB on disk; headless
+          # Chromium often needs 300–600 MiB RSS on top of the already-running
+          # OmniRoute/Node process. Stop if clearly insufficient.
+          MIN_MEM_KB = 800 * 1024       # 800 MiB available
+          MIN_DISK = 1536 * 1024 * 1024 # 1.5 GiB free on / or /home
+
+          print(f"mem_total_kib={mem_total_kb}")
+          print(f"mem_available_kib={mem_avail_kb}")
+          print(f"mem_available_mib={mem_avail_kb/1024:.1f}")
+          print(f"swap_free_kib={swap_free_kb}")
+          print(f"disk_root_avail_bytes={disk_root}")
+          print(f"disk_root_avail_gib={disk_root/1024/1024/1024:.2f}")
+          print(f"disk_home_avail_bytes={disk_home}")
+          print(f"disk_home_avail_gib={disk_home/1024/1024/1024:.2f}")
+          print(f"threshold_mem_mib={MIN_MEM_KB/1024:.0f}")
+          print(f"threshold_disk_gib={MIN_DISK/1024/1024/1024:.2f}")
+
+          reasons = []
+          if mem_avail_kb < MIN_MEM_KB:
+              reasons.append(f"MemAvailable {mem_avail_kb} kB ({mem_avail_kb/1024:.1f} MiB) < {MIN_MEM_KB/1024:.0f} MiB")
+          if max(disk_root, disk_home) < MIN_DISK:
+              reasons.append(
+                  f"disk avail root={disk_root} B ({disk_root/1024/1024/1024:.2f} GiB) home={disk_home} B ({disk_home/1024/1024/1024:.2f} GiB) < 1.50 GiB"
+              )
+          if reasons:
+              Path("/tmp/or-skip-install").write_text("\n".join(reasons) + "\n")
+              print("RESOURCE_INSUFFICIENT")
+              for r in reasons:
+                  print("reason", r)
+          else:
+              print("RESOURCE_OK")
+          PY
+
+          if [ -f /tmp/or-skip-install ]; then
+            echo "INSTALL_SKIPPED: RAM or disk is clearly insufficient for Chromium + OmniRoute + Node"
+            cat /tmp/or-skip-install
+            echo BROWSER_RUNTIME_STEP_DONE
+            exit 0
+          fi
+
+          echo "===== packs list ====="
+          /usr/local/bin/omniroute packs list 2>&1 | redact || true
+          /usr/local/bin/omniroute packs --help 2>&1 | redact || true
+
+          install_via_packs() {
+            echo "TRY_PACKS_INSTALL browser-runtime"
+            if /usr/local/bin/omniroute packs install browser-runtime 2>&1 | redact; then
+              echo "PACKS_INSTALL_OK"
+              return 0
+            fi
+            echo "PACKS_INSTALL_FAIL"
+            return 1
+          }
+
+          install_via_npm() {
+            # Official fallback. Install only into yc-user home under the
+            # OmniRoute pack path so /usr/local permissions are untouched.
+            # Do not extract archives over /usr/local. Do not use umask 077
+            # on a /usr/local extract (we are not extracting there).
+            echo "TRY_NPM_PLAYWRIGHT"
+            local pack="$HOME/.omniroute/packs/browser-runtime"
+            mkdir -p "$pack"
+            chmod 755 "$HOME/.omniroute" "$HOME/.omniroute/packs" "$pack" || true
+            # npm/playwright files in the home pack dir can be user-private
+            (
+              umask 022
+              cd "$pack"
+              if [ ! -f package.json ]; then
+                /usr/local/bin/npm init -y >/tmp/or-npm-init.log 2>&1 || true
+              fi
+              echo "npm_install_playwright_start"
+              if ! /usr/local/bin/npm i playwright --no-fund --no-audit >/tmp/or-npm-pw.log 2>&1; then
+                echo "NPM_PLAYWRIGHT_INSTALL_FAIL"
+                redact < /tmp/or-npm-pw.log | tail -n 80 || true
+                return 1
+              fi
+              echo "npm_install_playwright_ok"
+              # Keep Chromium under the pack so it is not written into /usr/local.
+              export PLAYWRIGHT_BROWSERS_PATH="$pack/browsers"
+              mkdir -p "$PLAYWRIGHT_BROWSERS_PATH"
+              echo "playwright_install_chromium_start"
+              if ! /usr/local/bin/npx --yes playwright install chromium >/tmp/or-pw-chrome.log 2>&1; then
+                echo "PLAYWRIGHT_CHROMIUM_INSTALL_FAIL"
+                redact < /tmp/or-pw-chrome.log | tail -n 120 || true
+                return 1
+              fi
+              echo "playwright_install_chromium_ok"
+              # Record chromium path for the unit, without dumping secrets.
+              /usr/local/bin/npx playwright install --dry-run chromium >/tmp/or-pw-dry.log 2>&1 || true
+              python3 - <<'PY'
+          import os, pathlib, re
+          pack = pathlib.Path.home() / ".omniroute/packs/browser-runtime"
+          browsers = pack / "browsers"
+          chromes = []
+          if browsers.exists():
+              for p in browsers.rglob("*"):
+                  name = p.name.lower()
+                  if p.is_file() and os.access(p, os.X_OK) and name in {"chrome", "chrome-headless-shell", "headless_shell", "chromium", "chromium-browser"}:
+                      chromes.append(str(p))
+          print("chromium_binaries", len(chromes))
+          for c in chromes[:8]:
+              print("chromium_path", c)
+          if chromes:
+              pathlib.Path("/tmp/or-chrome-path").write_text(chromes[0] + "\n")
+          # disk after install
+          st = os.statvfs("/")
+          print(f"disk_root_avail_bytes_after={st.f_bavail * st.f_frsize}")
+          PY
+            )
+            if [ ! -d "$pack/node_modules/playwright" ]; then
+              echo "NPM_PLAYWRIGHT_MISSING"
+              return 1
+            fi
+            echo "NPM_PLAYWRIGHT_OK"
+            return 0
+          }
+
+          INSTALLED=0
+          if install_via_packs; then
+            INSTALLED=1
+            # Pack may still need a Chromium download if the pack is JS-only.
+            if [ ! -f /tmp/or-chrome-path ]; then
+              echo "pack installed; ensuring chromium browser exists"
+              export PLAYWRIGHT_BROWSERS_PATH="$HOME/.omniroute/packs/browser-runtime/browsers"
+              mkdir -p "$PLAYWRIGHT_BROWSERS_PATH"
+              if [ -x "$HOME/.omniroute/packs/browser-runtime/node_modules/.bin/playwright" ] || [ -d "$HOME/.omniroute/packs/browser-runtime/node_modules/playwright" ]; then
+                (cd "$HOME/.omniroute/packs/browser-runtime" && /usr/local/bin/npx --yes playwright install chromium >/tmp/or-pw-chrome.log 2>&1) || true
+                redact < /tmp/or-pw-chrome.log | tail -n 40 || true
+              fi
+            fi
+          else
+            if install_via_npm; then
+              INSTALLED=1
+            fi
+          fi
+
+          if [ "$INSTALLED" != 1 ]; then
+            echo "INSTALL_FAILED"
+            echo BROWSER_RUNTIME_STEP_DONE
+            exit 0
+          fi
+          echo "INSTALL_OK"
+
+          echo "===== persist pack / chrome env in user unit (no secrets printed) ====="
+          UNIT="$HOME/.config/systemd/user/omniroute.service"
+          python3 - <<'PY'
+          from pathlib import Path
+          unit = Path.home() / ".config/systemd/user/omniroute.service"
+          envf = Path.home() / ".omniroute" / ".env"
+          pack = Path.home() / ".omniroute/packs/browser-runtime"
+          browsers = pack / "browsers"
+          chrome = None
+          p = Path("/tmp/or-chrome-path")
+          if p.exists():
+              chrome = p.read_text().strip() or None
+          wanted = {
+              "OMNIROUTE_SERVER_HOST": "127.0.0.1",
+              "REQUIRE_API_KEY": "true",
+              "PLAYWRIGHT_BROWSERS_PATH": str(browsers),
+          }
+          if chrome:
+              wanted["CLOUDFLARE_PLAYGROUND_CHROME_PATH"] = chrome
+
+          def upsert_env_file(path, wanted):
+              path.parent.mkdir(parents=True, exist_ok=True)
+              lines = path.read_text(errors="replace").splitlines() if path.exists() else []
+              seen = set()
+              out = []
+              for line in lines:
+                  raw = line.strip()
+                  if not raw or raw.startswith("#") or "=" not in raw:
+                      out.append(line)
+                      continue
+                  key = raw.split("=", 1)[0].strip()
+                  if key in wanted:
+                      out.append(f"{key}={wanted[key]}")
+                      seen.add(key)
+                  else:
+                      out.append(line)
+              for k, v in wanted.items():
+                  if k not in seen:
+                      out.append(f"{k}={v}")
+              path.write_text("\n".join(out) + "\n")
+              path.chmod(0o600)
+              print(f"env_updated {path}")
+
+          upsert_env_file(envf, wanted)
+
+          if unit.exists():
+              text = unit.read_text(errors="replace")
+              # Ensure Environment= lines under [Service] without dumping the file.
+              for key, val in wanted.items():
+                  line = f"Environment={key}={val}"
+                  import re
+                  pat = re.compile(rf"^Environment={re.escape(key)}=.*$", re.M)
+                  if pat.search(text):
+                      text = pat.sub(line, text)
+                  else:
+                      text = text.replace("[Service]", "[Service]\n" + line, 1)
+              unit.write_text(text)
+              print("unit_env_updated yes")
+          else:
+              print("unit_missing")
+          print("env_keys_set", ",".join(sorted(wanted)))
+          PY
+
+          echo "===== restart OmniRoute (headless, loopback, existing proxy env) ====="
+          /usr/local/bin/omniroute stop || true
+          systemctl --user daemon-reload || true
+          systemctl --user stop omniroute.service || true
+          sleep 2
+          systemctl --user start omniroute.service || /usr/local/bin/omniroute serve --headless --port 20128 --daemon || true
+          ok=0
+          for i in $(seq 1 40); do
+            if curl -sf --max-time 3 http://127.0.0.1:20128/api/monitoring/health >/dev/null 2>&1; then
+              echo "health ok after restart (${i})"
+              ok=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$ok" != 1 ]; then
+            echo "HEALTH FAILED after restart"
+            curl -sS --max-time 5 http://127.0.0.1:20128/api/monitoring/health || true
+            echo
+            exit 1
+          fi
+          curl -sS --max-time 5 http://127.0.0.1:20128/api/monitoring/health; echo
+          echo "===== listen address ====="
+          ss -ltn | awk 'NR==1 || /:20128/'
+          if ss -ltn | awk '$4 ~ /:20128$/ && $4 !~ /^127\.0\.0\.1:|^\[::1\]:/ {found=1} END{exit !found}'; then
+            echo "BIND_NOT_LOOPBACK"
+            exit 1
+          fi
+          echo "Bind is loopback-only"
+
+          echo "===== proxy still up? (checked from runner; local reminder) ====="
+          echo "health endpoint ok; proxy check is on russia-web before SSH"
+
+          if [ ! -s ~/.infinitum-secrets/OMNIROUTE_API_KEY ]; then
+            echo "KEY_MISSING: OmniRoute API key file is not present; cannot probe /v1"
+            echo BROWSER_RUNTIME_STEP_DONE
+            exit 0
+          fi
+          echo "KEY_READY (file present, value not printed)"
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          key = Path.home().joinpath(".infinitum-secrets/OMNIROUTE_API_KEY").read_text().strip()
+          Path("/tmp/or-auth-header").write_text("Authorization: Bearer " + key + "\n")
+          os.chmod("/tmp/or-auth-header", 0o600)
+          print("auth_header_ready yes")
+          PY
+
+          echo "===== chat-completions probe ====="
+          python3 - <<'PY'
+          import json, urllib.request, urllib.error, pathlib, time, re
+
+          def redact_text(s):
+              return re.sub(
+                  r"(sk-[A-Za-z0-9._-]+|Bearer [A-Za-z0-9._-]+|or-[A-Za-z0-9._-]+|omni[_-][A-Za-z0-9._-]+)",
+                  "[redacted]",
+                  s or "",
+              )
+
+          key = pathlib.Path.home().joinpath(".infinitum-secrets/OMNIROUTE_API_KEY").read_text().strip()
+          headers = {
+              "Content-Type": "application/json",
+              "Accept": "application/json",
+              "Authorization": "Bearer " + key,
+          }
+
+          def post(model):
+              body = {
+                  "model": model,
+                  "messages": [{"role": "user", "content": "Reply with the single word pong."}],
+                  "max_tokens": 32,
+                  "temperature": 0,
+              }
+              req = urllib.request.Request(
+                  "http://127.0.0.1:20128/v1/chat/completions",
+                  data=json.dumps(body).encode(),
+                  headers=headers,
+                  method="POST",
+              )
+              t0 = time.time()
+              try:
+                  with urllib.request.urlopen(req, timeout=180) as resp:
+                      raw, hdrs, status = resp.read(), dict(resp.headers), resp.status
+              except urllib.error.HTTPError as e:
+                  raw, hdrs, status = e.read(), dict(e.headers), e.code
+              except Exception as e:
+                  return {
+                      "model_requested": model,
+                      "error": type(e).__name__,
+                      "error_msg": redact_text(str(e))[:400],
+                  }
+              elapsed = round(time.time() - t0, 2)
+              try:
+                  payload = json.loads(raw.decode("utf-8", "replace") or "{}")
+              except Exception:
+                  payload = None
+              snippet = ""
+              used = None
+              if isinstance(payload, dict):
+                  used = payload.get("model")
+                  choices = payload.get("choices") or []
+                  if choices and isinstance(choices[0], dict):
+                      msg = choices[0].get("message") or {}
+                      snippet = msg.get("content") or choices[0].get("text") or ""
+              interesting = {}
+              for hk, hv in hdrs.items():
+                  l = hk.lower()
+                  if l.startswith("x-omniroute") or l in ("x-request-id", "x-model", "x-provider"):
+                      interesting[hk] = redact_text(str(hv))[:500]
+              err = None
+              if isinstance(payload, dict):
+                  err = payload.get("error")
+                  if isinstance(err, dict):
+                      err = {k: redact_text(str(err.get(k)))[:500] for k in list(err)[:8]}
+                  elif err is not None:
+                      err = redact_text(str(err))[:500]
+              return {
+                  "model_requested": model,
+                  "http_status": status,
+                  "elapsed_s": elapsed,
+                  "model_used": used,
+                  "headers": interesting,
+                  "snippet": redact_text(str(snippet))[:240],
+                  "error": err,
+              }
+
+          results = []
+          success = None
+          for model in ("auto/best-coding", "auto/coding:free"):
+              print("PROBE_START", model, flush=True)
+              result = post(model)
+              results.append(result)
+              print("PROBE_RESULT", json.dumps(result, ensure_ascii=False), flush=True)
+              if result.get("http_status") == 200 and result.get("snippet"):
+                  success = result
+          open("/tmp/or-probe-results.json", "w").write(json.dumps(results, indent=2))
+          if success:
+              print("PROBE_SUCCESS", json.dumps(success, ensure_ascii=False))
+          else:
+              print("PROBE_FAILED")
+          PY
+
+          echo "===== resources after probe ====="
+          awk '/MemTotal|MemFree|MemAvailable|SwapFree/ {printf "%s %s kB\n", $1, $2}' /proc/meminfo
+          df -B1 -P / /home 2>/dev/null | awk 'NR==1 || $6=="/" || $6=="/home"'
+          echo "===== listen address final ====="
+          ss -ltn | awk 'NR==1 || /:20128/'
+          echo "===== health final ====="
+          curl -sS --max-time 5 http://127.0.0.1:20128/api/monitoring/health; echo
+          echo BROWSER_RUNTIME_STEP_DONE
+          rm -f /tmp/or-auth-header
+          REMOTE
