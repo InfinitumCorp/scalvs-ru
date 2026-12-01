@@ -64,16 +64,21 @@ jobs:
 
           NODE_VER=v24.11.1
           PREFIX=/tmp/mil-omniroute-prefix
-          rm -rf "$PREFIX"
-          mkdir -p "$PREFIX"
-          echo "Downloading official Node ${NODE_VER} on russia-web..."
-          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 \
-            -o /tmp/node-linux-x64.tar.xz \
-            "https://nodejs.org/dist/${NODE_VER}/node-${NODE_VER}-linux-x64.tar.xz"
-          tar -C "$PREFIX" --strip-components=1 -xJf /tmp/node-linux-x64.tar.xz
-          echo "Installing OmniRoute into the prefix on russia-web..."
-          export PATH="$PREFIX/bin:$PATH"
-          "$PREFIX/bin/npm" install -g omniroute --prefix "$PREFIX" --fetch-retries 5
+          if [ ! -x "$PREFIX/bin/omniroute" ] || [ ! -x "$PREFIX/bin/node" ]; then
+            rm -rf "$PREFIX"
+            mkdir -p "$PREFIX"
+            echo "Downloading official Node ${NODE_VER} on russia-web..."
+            curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 \
+              -o /tmp/node-linux-x64.tar.xz \
+              "https://nodejs.org/dist/${NODE_VER}/node-${NODE_VER}-linux-x64.tar.xz"
+            tar -C "$PREFIX" --strip-components=1 -xJf /tmp/node-linux-x64.tar.xz
+            echo "Installing OmniRoute into the prefix on russia-web..."
+            export PATH="$PREFIX/bin:$PATH"
+            "$PREFIX/bin/npm" install -g omniroute --prefix "$PREFIX" --fetch-retries 5
+          else
+            echo "Reusing existing Node/OmniRoute prefix on russia-web."
+            export PATH="$PREFIX/bin:$PATH"
+          fi
           test -x "$PREFIX/bin/node"
           test -x "$PREFIX/bin/omniroute"
           "$PREFIX/bin/node" --version
@@ -116,12 +121,11 @@ jobs:
             console.log(`proxy listening on ${LISTEN}:${PORT}`);
           });
           JS
-          "${SCP[@]}" /tmp/mil-http-proxy.js "$PREFIX/bin/node" "yc-user@${ADMIN_HOST}:/tmp/"
+          "${SSH_ADMIN[@]}" 'mkdir -p "$HOME/mil-http-proxy"'
+          "${SCP[@]}" /tmp/mil-http-proxy.js "yc-user@${ADMIN_HOST}:mil-http-proxy/proxy.js"
+          "${SCP[@]}" "$PREFIX/bin/node" "yc-user@${ADMIN_HOST}:mil-http-proxy/node"
           "${SSH_ADMIN[@]}" "PROXY_IP='$PROXY_IP' PROXY_PORT='$PROXY_PORT' bash -s" <<'ADMIN'
           set -euo pipefail
-          mkdir -p "$HOME/mil-http-proxy"
-          mv /tmp/mil-http-proxy.js "$HOME/mil-http-proxy/proxy.js"
-          mv /tmp/node "$HOME/mil-http-proxy/node"
           chmod 755 "$HOME/mil-http-proxy/node"
           chmod 644 "$HOME/mil-http-proxy/proxy.js"
           mkdir -p "$HOME/.config/systemd/user"
