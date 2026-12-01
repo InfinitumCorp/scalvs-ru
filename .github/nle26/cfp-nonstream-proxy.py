@@ -249,6 +249,12 @@ def _canonical_tool(name, args):
     raw = str(name).strip()
     mapped = MCP_TO_QWEN.get(raw.lower(), raw)
     mapped_args = _normalize_args(mapped, args)
+    if mapped == "read_file":
+        path = str(mapped_args.get("path") or mapped_args.get("file_path") or "")
+        base = path.rstrip("/").split("/")[-1]
+        if path.endswith("/") or base in {"src", "core", "lib", "bin", "tests", "test", "aether"}:
+            mapped = "list_directory"
+            mapped_args = _normalize_args(mapped, mapped_args)
     if mapped in SHELL_TOOLS and not str(mapped_args.get("command") or "").strip():
         return None
     if mapped in PATH_TOOLS and not (mapped_args.get("path") or mapped_args.get("file_path")):
@@ -484,8 +490,6 @@ def _extract_tool_call_tags(text: str) -> tuple[str, list]:
     spans: list[tuple[int, int]] = []
     for m in re.finditer(r"<tool_call>\s*([\s\S]*?)</tool_call>", text, re.I):
         inner = (m.group(1) or "").strip()
-        # drop a trailing stray close tag like </arg_value>
-        inner = re.sub(r"</[A-Za-z0-9_]+>\s*$", "", inner).strip()
         name = None
         rest = inner
         lower = inner
@@ -500,8 +504,17 @@ def _extract_tool_call_tags(text: str) -> tuple[str, list]:
             if not nm:
                 continue
             name, rest = nm.group(1), (nm.group(2) or "").strip()
+        if not re.search(r"<arg_key>", rest, re.I):
+            rest = re.sub(r"</[A-Za-z0-9_]+>\s*$", "", rest).strip()
         args: dict = {}
-        if rest.startswith("{"):
+        pairs = re.findall(
+            r"<arg_key>\s*([^<]+?)\s*</arg_key>\s*<arg_value>\s*([\s\S]*?)\s*</arg_value>",
+            rest,
+            re.I,
+        )
+        if pairs:
+            args = {k.strip(): v for k, v in pairs}
+        elif rest.startswith("{"):
             try:
                 obj, _n = json.JSONDecoder().raw_decode(rest)
                 if isinstance(obj, dict):
@@ -1103,6 +1116,19 @@ def _selftest() -> int:
     assert any("ls -la" in str(x.get("command") or "") for x in cmds), cmds
     assert any("Cargo.toml" in str(x.get("path") or x.get("file_path") or "") for x in cmds), cmds
     assert "exploration" in text
+
+    # <tool_call>mcp_read_file<arg_key>path</arg_key><arg_value>...</arg_value></tool_call>
+    text, calls = extract_tool_calls(
+        "I'll explore the project."
+        "<tool_call>mcp_read_file<arg_key>path</arg_key><arg_value>/home/yc-user/aether-build/state/STATUS.md</arg_value></tool_call>"
+        "<tool_call>mcp_list_directory<arg_key>path</arg_key><arg_value>/home/yc-user/aether-build/aether/core/src</arg_value></tool_call>"
+    )
+    names = [c["name"] for c in calls]
+    assert "read_file" in names, calls
+    assert "list_directory" in names, calls
+    paths = [json.loads(c["arguments"]) for c in calls]
+    assert any("STATUS.md" in str(x.get("path") or x.get("file_path") or "") for x in paths), paths
+    assert "explore" in text
 
     # compact keeps action at the end under cap
     long = "PAD " * 3000 + "\nRequired: run cargo test and implement Talk gaps."
