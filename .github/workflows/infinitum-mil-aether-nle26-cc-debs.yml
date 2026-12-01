@@ -1,0 +1,50 @@
+name: infinitum-mil-aether-nle26-cc-debs
+
+# Temporary dispatch-only: fetch gcc/binutils/make debs on russia-web,
+# install them on Infinitum MIL with dpkg (MIL has no HTTP to Ubuntu
+# mirrors), re-run cargo test, write STATUS.md, always restart the loop.
+# Does not change deploy-yandex.yml. Does not open ports. Never prints secrets.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cc-debs-and-retest:
+    name: copy gcc debs, cargo test, resume loop
+    runs-on: [self-hosted, yandex-ru, russia-web]
+    timeout-minutes: 45
+    steps:
+      - name: Checkout NLE-26 scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/nle26
+          sparse-checkout-cone-mode: true
+      - name: Fetch debs, install on MIL, cargo test, resume
+        env:
+          SSH_KEY: ${{ secrets.YANDEX_INFINITUM_SSH }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SSH_KEY:-}" ]; then echo "missing required secrets"; exit 1; fi
+          umask 077
+          KEY=$(mktemp)
+          printf '%s\n' "$SSH_KEY" > "$KEY"
+          chmod 600 "$KEY"
+          DEBDIR=/tmp/mil-cc-debs
+          cleanup() { rm -f "$KEY"; }
+          trap cleanup EXIT
+          SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=120)
+          NLE="$GITHUB_WORKSPACE/.github/nle26"
+          python3 "$NLE/cfp-nonstream-proxy.py" --selftest
+          python3 "$NLE/fetch-cc-debs.py" "$DEBDIR"
+          ls -l "$DEBDIR" | tail -n 40
+          echo "DEB_BYTES=$(du -sb "$DEBDIR" | awk '{print $1}')"
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'mkdir -p /tmp/mil-nle26-stage /tmp/mil-cc-debs /home/yc-user/aether-build/bin /home/yc-user/aether-build/state /home/yc-user/aether-build/logs'
+          scp -q "${SSH_OPTS[@]}" \
+            "$NLE/cfp-nonstream-proxy.py" "$NLE/qwen-loop.sh" "$NLE/remote-cc-cargo-resume.sh" \
+            yc-user@10.130.0.12:/tmp/mil-nle26-stage/
+          scp -q "${SSH_OPTS[@]}" "$DEBDIR"/*.deb yc-user@10.130.0.12:/tmp/mil-cc-debs/
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'bash /tmp/mil-nle26-stage/remote-cc-cargo-resume.sh'
+          echo "CC_DEBS_JOB_DONE"
