@@ -387,6 +387,9 @@ def _extract_mcp_envelopes(text: str) -> tuple[str, list]:
 
 
 
+ATTR_RE = re.compile(r"""([A-Za-z0-9_]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')""")
+
+
 def _extract_xml_envelopes(text: str) -> tuple[str, list]:
     """Lift XML tool tags the model emits instead of OpenAI tool_calls, e.g.
 
@@ -396,21 +399,43 @@ def _extract_xml_envelopes(text: str) -> tuple[str, list]:
     """
     tag_re = re.compile(
         r"<(mcp_[A-Za-z0-9_]+|read_file|write_file|run_shell_command|execute_command|"
-        r"list_directory|list_dir|replace|glob|grep_search|read_many_files)>\s*([\s\S]*?)</\1>",
+        r"list_directory|list_dir|replace|glob|grep_search|read_many_files)(\s[^>]*)?>([\s\S]*?)</\1>",
         re.I,
     )
     calls: list[dict] = []
     spans: list[tuple[int, int]] = []
     for m in tag_re.finditer(text):
         name = m.group(1)
-        body = m.group(2) or ""
+        attr_s = m.group(2) or ""
+        body = m.group(3) or ""
         args: dict = {}
+        for am in re.finditer(ATTR_RE, attr_s):
+            key = am.group(1).lower()
+            val = am.group(2) if am.group(2) is not None else am.group(3)
+            if key == "arguments":
+                try:
+                    obj = json.loads(val)
+                    if isinstance(obj, dict):
+                        args.update(obj)
+                        continue
+                except Exception:
+                    pass
+            if key not in {"tool_name", "name", "type", "id"}:
+                args[key] = val
         for km in re.finditer(r"<([A-Za-z0-9_]+)>\s*([\s\S]*?)\s*</\1>", body):
             args[km.group(1).lower()] = km.group(2)
         if not args:
             bare = body.strip()
             if bare:
-                args = {"_bare": bare}
+                if bare.startswith("{"):
+                    try:
+                        obj, _n = json.JSONDecoder().raw_decode(bare)
+                        if isinstance(obj, dict):
+                            args = obj
+                    except Exception:
+                        args = {"_bare": bare}
+                else:
+                    args = {"_bare": bare}
         if "_bare" in args:
             bare = args.pop("_bare")
             lname = name.lower()
@@ -932,6 +957,16 @@ def _selftest() -> int:
     assert calls and calls[0]["name"] == "read_file", calls
     r = json.loads(calls[0]["arguments"])
     assert "lib.rs" in (r.get("path") or r.get("file_path")), r
+    # Attribute form used after the mashed-tag fix:
+    # <mcp_execute_command tool_name="mcp_execute_command" arguments='{"command": "ls ..."}'></mcp_execute_command>
+    text, calls = extract_tool_calls(
+        "First, let me examine the project structure:\n\n"
+        '<mcp_execute_command tool_name="mcp_execute_command" arguments=\'{"command": "ls -la /home/yc-user/aether-build/aether/core/src"}\'></mcp_execute_command>\n'
+    )
+    assert len(calls) == 1, calls
+    assert calls[0]["name"] == "run_shell_command", calls
+    a = json.loads(calls[0]["arguments"])
+    assert "ls -la" in a["command"] and "core/src" in a["command"], a
     # compact keeps action at the end under cap
     long = "PAD " * 3000 + "\nRequired: run cargo test and implement Talk gaps."
     kept, info = compact_messages([{"role": "user", "content": long}])
