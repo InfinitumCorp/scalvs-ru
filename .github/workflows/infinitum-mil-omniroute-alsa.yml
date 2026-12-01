@@ -1,0 +1,198 @@
+name: infinitum-mil-omniroute-alsa
+
+# Temporary dispatch-only job: install the missing libasound2 packages on MIL
+# (the only remaining Chrome shared library) and re-probe free coding routes.
+# Does not change deploy-yandex.yml.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install-alsa-and-probe:
+    name: install libasound2 and probe
+    runs-on: [self-hosted, yandex-ru, russia-web]
+    timeout-minutes: 20
+    steps:
+      - name: Copy libasound2 debs to MIL, install, probe
+        env:
+          SSH_KEY: ${{ secrets.YANDEX_INFINITUM_SSH }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SSH_KEY:-}" ]; then echo "missing required secrets"; exit 1; fi
+          umask 077
+          KEY=$(mktemp)
+          printf '%s\n' "$SSH_KEY" > "$KEY"
+          chmod 600 "$KEY"
+          cleanup() { rm -f "$KEY"; }
+          trap cleanup EXIT
+          SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
+
+          mkdir -p /tmp/mil-alsa-debs
+          cd /tmp/mil-alsa-debs
+          for url in \
+            'https://mirror.yandex.ru/ubuntu/pool/main/a/alsa-lib/libasound2t64_1.2.11-1ubuntu0.5_amd64.deb' \
+            'https://mirror.yandex.ru/ubuntu/pool/main/a/alsa-lib/libasound2-data_1.2.11-1ubuntu0.5_all.deb'
+          do
+            echo "GET $url"
+            curl -fsSL --retry 3 --connect-timeout 20 --max-time 120 -O "$url"
+          done
+          ls -l
+          scp "${SSH_OPTS[@]}" ./*.deb yc-user@10.130.0.12:/tmp/mil-chrome-debs/
+
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          redact() { sed -E 's/(sk-[A-Za-z0-9._-]+|Bearer [A-Za-z0-9._-]+|or-[A-Za-z0-9._-]+|omni[_-][A-Za-z0-9._-]+)/[redacted]/g'; }
+          echo "host=$(hostname)"
+          export PATH="/usr/local/bin:$PATH"
+          CHROME="$HOME/.omniroute/packs/browser-runtime/browsers/chromium-1255/chrome-linux64/chrome"
+          set +e
+          sudo -n dpkg -i /tmp/mil-chrome-debs/libasound2t64_1.2.11-1ubuntu0.5_amd64.deb /tmp/mil-chrome-debs/libasound2-data_1.2.11-1ubuntu0.5_all.deb >/tmp/or-dpkg-alsa.log 2>&1
+          echo "dpkg_alsa_exit=$?"
+          redact < /tmp/or-dpkg-alsa.log | tail -n 40 || true
+          sudo -n dpkg --configure -a >/tmp/or-dpkg-cfg.log 2>&1
+          echo "dpkg_configure_exit=$?"
+          redact < /tmp/or-dpkg-cfg.log | tail -n 30 || true
+          set -e
+          echo "ldd_missing_after"
+          ldd "$CHROME" 2>/dev/null | awk '/not found/' || echo "none"
+          echo "ldd_missing_count $(ldd "$CHROME" 2>/dev/null | awk '/not found/' | wc -l)"
+          set +e
+          timeout 20 "$CHROME" --headless=new --disable-gpu --dump-dom about:blank >/tmp/or-chrome-plain.out 2>/tmp/or-chrome-plain.err
+          echo "chrome_plain_exit=$?"
+          redact < /tmp/or-chrome-plain.err | tail -n 20 || true
+          timeout 20 "$CHROME" --headless=new --no-sandbox --disable-dev-shm-usage --disable-gpu --dump-dom about:blank >/tmp/or-chrome-ns.out 2>/tmp/or-chrome-ns.err
+          echo "chrome_nosandbox_exit=$?"
+          redact < /tmp/or-chrome-ns.err | tail -n 20 || true
+          set -e
+          PLAIN_OK=0; NS_OK=0
+          timeout 20 "$CHROME" --headless=new --disable-gpu --dump-dom about:blank >/dev/null 2>&1 && PLAIN_OK=1 || PLAIN_OK=0
+          timeout 20 "$CHROME" --headless=new --no-sandbox --disable-dev-shm-usage --disable-gpu --dump-dom about:blank >/dev/null 2>&1 && NS_OK=1 || NS_OK=0
+          echo "chrome_recheck plain=$PLAIN_OK nosandbox=$NS_OK"
+          if [ "$PLAIN_OK" != 1 ] && [ "$NS_OK" != 1 ]; then
+            echo "CHROME_STILL_CANNOT_LAUNCH after libasound2"
+            echo ALSA_STEP_DONE
+            exit 0
+          fi
+          if [ "$PLAIN_OK" != 1 ] && [ "$NS_OK" = 1 ]; then
+            echo "WRAPPING_CHROME"
+            WRAP="$HOME/.omniroute/packs/browser-runtime/chrome-wrapped"
+            umask 022
+            cat > "$WRAP" <<WRAP
+          #!/bin/bash
+          exec "$CHROME" --no-sandbox --disable-dev-shm-usage --disable-gpu "\$@"
+          WRAP
+            chmod 755 "$WRAP"
+            python3 - <<'PY'
+          from pathlib import Path
+          import re
+          wrap=str(Path.home()/".omniroute/packs/browser-runtime/chrome-wrapped")
+          wanted={"OMNIROUTE_SERVER_HOST":"127.0.0.1","REQUIRE_API_KEY":"true","PLAYWRIGHT_BROWSERS_PATH":str(Path.home()/".omniroute/packs/browser-runtime/browsers"),"CLOUDFLARE_PLAYGROUND_CHROME_PATH":wrap}
+          envf=Path.home()/".omniroute/.env"
+          lines=envf.read_text(errors="replace").splitlines() if envf.exists() else []
+          seen=set(); out=[]
+          for line in lines:
+              raw=line.strip()
+              if not raw or raw.startswith("#") or "=" not in raw:
+                  out.append(line); continue
+              key=raw.split("=",1)[0].strip()
+              if key in wanted:
+                  out.append(f"{key}={wanted[key]}"); seen.add(key)
+              else:
+                  out.append(line)
+          for k,v in wanted.items():
+              if k not in seen: out.append(f"{k}={v}")
+          envf.write_text("\n".join(out)+"\n"); envf.chmod(0o600)
+          unit=Path.home()/".config/systemd/user/omniroute.service"
+          if unit.exists():
+              text=unit.read_text(errors="replace")
+              for key,val in wanted.items():
+                  line=f"Environment={key}={val}"
+                  pat=re.compile(rf"^Environment={re.escape(key)}=.*$", re.M)
+                  text=pat.sub(line, text) if pat.search(text) else text.replace("[Service]","[Service]\n"+line,1)
+              unit.write_text(text)
+              print("wrapper_env_updated yes")
+          PY
+          else
+            echo "chrome_launches_without_wrapper"
+          fi
+
+          /usr/local/bin/omniroute stop || true
+          systemctl --user daemon-reload || true
+          systemctl --user stop omniroute.service || true
+          sleep 2
+          systemctl --user start omniroute.service || /usr/local/bin/omniroute serve --headless --port 20128 --daemon || true
+          ok=0
+          for i in $(seq 1 30); do
+            if curl -sf --max-time 3 http://127.0.0.1:20128/api/monitoring/health >/dev/null 2>&1; then
+              echo "health ok after restart (${i})"; ok=1; break
+            fi
+            sleep 2
+          done
+          if [ "$ok" != 1 ]; then echo "HEALTH FAILED"; exit 1; fi
+          ss -ltn | awk 'NR==1 || /:20128/'
+          if ss -ltn | awk '$4 ~ /:20128$/ && $4 !~ /^127\.0\.0\.1:|^\[::1\]:/ {found=1} END{exit !found}'; then
+            echo "BIND_NOT_LOOPBACK"; exit 1
+          fi
+          curl -sS --max-time 5 http://127.0.0.1:20128/api/monitoring/health; echo
+          test -s ~/.infinitum-secrets/OMNIROUTE_API_KEY
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, urllib.request, urllib.error, time, re
+          def redact_text(s):
+              return re.sub(r"(sk-[A-Za-z0-9._-]+|Bearer [A-Za-z0-9._-]+|or-[A-Za-z0-9._-]+|omni[_-][A-Za-z0-9._-]+)","[redacted]",s or "")
+          key=Path.home().joinpath(".infinitum-secrets/OMNIROUTE_API_KEY").read_text().strip()
+          headers={"Content-Type":"application/json","Accept":"application/json","Authorization":"Bearer "+key}
+          def post(model):
+              body={"model":model,"messages":[{"role":"user","content":"Reply with the single word pong."}],"max_tokens":32,"temperature":0}
+              req=urllib.request.Request("http://127.0.0.1:20128/v1/chat/completions", data=json.dumps(body).encode(), headers=headers, method="POST")
+              t0=time.time()
+              try:
+                  with urllib.request.urlopen(req, timeout=180) as resp:
+                      raw,hdrs,status=resp.read(),dict(resp.headers),resp.status
+              except urllib.error.HTTPError as e:
+                  raw,hdrs,status=e.read(),dict(e.headers),e.code
+              except Exception as e:
+                  return {"model_requested":model,"error":type(e).__name__,"error_msg":redact_text(str(e))[:400]}
+              elapsed=round(time.time()-t0,2)
+              try: payload=json.loads(raw.decode("utf-8","replace") or "{}")
+              except Exception: payload=None
+              snippet=""; used=None
+              if isinstance(payload, dict):
+                  used=payload.get("model")
+                  choices=payload.get("choices") or []
+                  if choices and isinstance(choices[0], dict):
+                      msg=choices[0].get("message") or {}
+                      snippet=msg.get("content") or choices[0].get("text") or ""
+              interesting={}
+              for hk,hv in hdrs.items():
+                  l=hk.lower()
+                  if l.startswith("x-omniroute") or l in ("x-request-id","x-model","x-provider"):
+                      interesting[hk]=redact_text(str(hv))[:500]
+              err=None
+              if isinstance(payload, dict):
+                  err=payload.get("error")
+                  if isinstance(err, dict):
+                      err={k: redact_text(str(err.get(k)))[:500] for k in list(err)[:8]}
+                  elif err is not None:
+                      err=redact_text(str(err))[:500]
+              return {"model_requested":model,"http_status":status,"elapsed_s":elapsed,"model_used":used,"headers":interesting,"snippet":redact_text(str(snippet))[:240],"error":err}
+          success=None
+          for model in ("auto/best-coding","auto/coding:free","cfp/zai-org/glm-4.7-flash"):
+              print("PROBE_START", model, flush=True)
+              result=post(model)
+              print("PROBE_RESULT", json.dumps(result, ensure_ascii=False), flush=True)
+              if result.get("http_status")==200 and result.get("snippet"):
+                  success=result
+                  break
+          print("PROBE_SUCCESS" if success else "PROBE_FAILED", json.dumps(success, ensure_ascii=False) if success else "")
+          PY
+          if [ -f "$HOME/.omniroute/logs/application/app.log" ]; then
+            grep -Ei "playwright|chromium|chrome|playground|cloudflare|cfp|sandbox|browser session|Attention Required|fingerprint|Failed to launch" "$HOME/.omniroute/logs/application/app.log" | tail -n 80 | redact || true
+          fi
+          awk '/MemTotal|MemAvailable|SwapFree/ {printf "%s %s kB\n", $1, $2}' /proc/meminfo
+          df -B1 -P / | awk 'NR==1 || $6=="/"'
+          ss -ltn | awk 'NR==1 || /:20128/'
+          echo ALSA_STEP_DONE
+          REMOTE
