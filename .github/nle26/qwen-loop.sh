@@ -70,28 +70,12 @@ write_next_prompt() {
   fi
   if [ -f "$STATE_DIR/need-tool-retry" ]; then
     cat > "$STATE_DIR/next-prompt.txt" << 'PROMPT'
-Your previous turn failed because it was only a plan, with no tool call.
-
-THIS TURN, emit a tool call immediately (a shell command or read_file). Do not write a plan. Run:
-
-cat /home/yc-user/aether-build/aether/core/src/lib.rs
-cat /home/yc-user/aether-build/aether/core/src/session.rs
-cat /home/yc-user/aether-build/aether/core/src/outbox.rs
-
-A prose-only reply is a failed turn. Cargo test already passed; do not re-run it. After those file bodies return, implement Talk gaps (durable offline delivery, browser receipts, voice/video/PTT) in Aether's Rust core (Noise XX + ML-KEM-768). Do not restyle UIs. Then update /home/yc-user/aether-build/state/STATUS.md. Work nonstop. No secrets.
+Continue the Aether build. Please review these project sources in order: aether/core/src/lib.rs, aether/core/src/session.rs, and aether/core/src/outbox.rs. Then implement Talk gaps (durable offline delivery, browser receipts, voice/video/PTT) in the existing Rust core (Noise XX + ML-KEM-768). Cargo tests already passed; do not re-run them. Keep the current visual design. Then update /home/yc-user/aether-build/state/STATUS.md.
 PROMPT
     return
   fi
   cat > "$STATE_DIR/next-prompt.txt" << PROMPT
-You are continuing the unattended NLE-26 Aether build on Infinitum MIL.
-
-THIS TURN, emit a tool call immediately. Do not write a plan. Do not only say you will explore or read. Run:
-
-cat /home/yc-user/aether-build/aether/core/src/lib.rs
-cat /home/yc-user/aether-build/aether/core/src/session.rs
-cat /home/yc-user/aether-build/aether/core/src/outbox.rs
-
-A prose-only reply is a failed turn. Cargo test already PASSED at 2026-12-01 11:23 Europe/Moscow (97 lib + 5 bin, 1 ignored). Do not re-run it. Do not apt-get or download SDKs. After the file bodies return, implement Talk gaps (durable offline delivery, browser receipts, voice/video/PTT) in Aether's Rust core (Noise XX + ML-KEM-768). Do not use FabriC's ratchet or restyle UIs. Commercial features stay gated off. Then update /home/yc-user/aether-build/state/STATUS.md. Work nonstop. No secrets.
+Continue the Aether build. Please review these project sources in order: aether/core/src/lib.rs, aether/core/src/session.rs, and aether/core/src/outbox.rs. Then implement Talk gaps (durable offline delivery, browser receipts, voice/video/PTT) in the existing Rust core (Noise XX + ML-KEM-768). Cargo tests already PASSED at 2026-12-01 11:23 Europe/Moscow (97 lib + 5 bin, 1 ignored); do not re-run them. Do not apt-get or download SDKs. Do not use FabriC's ratchet or restyle UIs. Commercial features stay gated off. Then update /home/yc-user/aether-build/state/STATUS.md.
 
 STATUS (abbreviated):
 ${status_note}

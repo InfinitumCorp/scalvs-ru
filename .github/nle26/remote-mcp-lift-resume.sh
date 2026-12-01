@@ -123,6 +123,28 @@ git -C "$ROOT/aether" rev-parse HEAD
 git -C "$ROOT/aether" status -sb
 git -C "$ROOT/aether" log --oneline -3
 
+echo "---- source-body evidence (sanitized; no secrets) ----"
+EVID_FILES=()
+[ -f "$ROOT/state/last-turn.raw" ] && EVID_FILES+=("$ROOT/state/last-turn.raw")
+[ -f "$ROOT/state/last-turn.txt" ] && EVID_FILES+=("$ROOT/state/last-turn.txt")
+[ -f "$LOG" ] && EVID_FILES+=("$LOG")
+if [ ${#EVID_FILES[@]} -gt 0 ]; then
+  if grep -Eaq 'pub |fn |use crate|struct |impl |mod ' "${EVID_FILES[@]}"; then
+    echo "SOURCE_BODY_TOKENS=1"
+    grep -Ea -m 8 -n 'pub |fn |use crate|struct |impl |mod |tool_result' "${EVID_FILES[@]}" \
+      | sed -E 's/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g' \
+      | cut -c1-220
+  else
+    echo "SOURCE_BODY_TOKENS=0"
+  fi
+else
+  echo "SOURCE_BODY_TOKENS=no_files"
+fi
+journalctl --user -u cfp-nonstream-proxy.service --since "$since_ts" --no-pager 2>/dev/null \
+  | grep -E 'sse_complete|lifted_tool|tool_result|upstream_502|Blocked|in_chars|compact' \
+  | sed -E 's/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g' \
+  | tail -n 40 || true
+
 awk '/MemTotal:|MemAvailable:|SwapFree:/ {print}' /proc/meminfo
 df -hT /
 ss -ltn | grep -E '20128|20129' || true
