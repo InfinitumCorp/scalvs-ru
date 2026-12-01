@@ -639,6 +639,37 @@ def _extract_plan_tool_lines(text: str) -> tuple[str, list]:
     return text, calls
 
 
+
+def _extract_execute_blocks(text: str) -> tuple[str, list]:
+    """Lift <execute><command>cmd</command><description>...</description></execute>."""
+    calls: list[dict] = []
+    spans: list[tuple[int, int]] = []
+    for m in re.finditer(r"<execute>\s*([\s\S]*?)</execute>", text, re.I):
+        body = m.group(1) or ""
+        cm = re.search(r"<command>\s*([\s\S]*?)\s*</command>", body, re.I)
+        if not cm:
+            continue
+        cmd = (cm.group(1) or "").strip()
+        if not cmd:
+            continue
+        args = {"command": cmd}
+        dm = re.search(r"<description>\s*([\s\S]*?)\s*</description>", body, re.I)
+        if dm:
+            desc = (dm.group(1) or "").strip()
+            if desc:
+                args["description"] = desc
+        canon = _canonical_tool("run_shell_command", args)
+        if canon:
+            calls.append(canon)
+            spans.append(m.span())
+    if calls:
+        new = text
+        for a, b in reversed(spans):
+            new = new[:a] + new[b:]
+        text = new.strip()
+    return text, calls
+
+
 def extract_tool_calls(text: str) -> tuple[str, list]:
     """Lift common CFP text envelopes into OpenAI tool_calls. Conservative."""
     if not text or not text.strip():
@@ -770,6 +801,8 @@ def extract_tool_calls(text: str) -> tuple[str, list]:
         text, calls = _extract_xml_envelopes(text)
     if not calls:
         text, calls = _extract_plan_tool_lines(text)
+    if not calls:
+        text, calls = _extract_execute_blocks(text)
 
     # Remap mcp_* names from any earlier lift path into official Qwen tools.
     normalized = []
@@ -1241,6 +1274,21 @@ def _selftest() -> int:
     assert calls[0]["name"] == "run_shell_command", calls
     a = json.loads(calls[0]["arguments"])
     assert "pwd && ls -la" in a.get("command", ""), a
+    assert "I'll implement" in text
+
+    # <execute><command>...</command></execute> used after the 13:27 Europe/Moscow restart
+    text, calls = extract_tool_calls(
+        "I'll implement Talk gaps in Aether's Rust core. Let me first explore the current codebase structure.\n\n"
+        "<execute>\n"
+        '<command>find /home/yc-user/aether-build/aether/core -type f -name "*.rs" | head -30</command>\n'
+        "<description>Explore core Rust source files</description>\n"
+        "</execute>\n"
+    )
+    assert len(calls) == 1, calls
+    assert calls[0]["name"] == "run_shell_command", calls
+    a = json.loads(calls[0]["arguments"])
+    assert "aether/core" in a.get("command", "") and "head -30" in a.get("command", ""), a
+    assert a.get("description") == "Explore core Rust source files", a
     assert "I'll implement" in text
 
     # compact keeps action at the end under cap
