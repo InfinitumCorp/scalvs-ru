@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Loopback-only stream-coalesce proxy in front of OmniRoute.
 
-For POST /v1/chat/completions with stream=true, send stream=false upstream
-and wrap the completed JSON as SSE. Bind is 127.0.0.1 only. Never logs secrets.
+For POST /v1/chat/completions with stream=true, send stream=false upstream,
+compact the prompt under Cloudflare Playground's 6000-character cap, wrap the
+JSON as SSE, and lift text-shaped tool calls into OpenAI tool_calls so Qwen
+Code can keep the agent loop going. Bind is 127.0.0.1 only. Never logs secrets.
 """
 from __future__ import annotations
 
 import json
+import re
 import sys
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -16,8 +20,12 @@ UPSTREAM = "http://127.0.0.1:20128"
 HOST = "127.0.0.1"
 PORT = 20129
 TIMEOUT = 300
-# Cloudflare Playground rejects prompts over 6000 characters. Keep a margin.
 CFP_MAX_CHARS = 5500
+STICKY = (
+    "REQUIRED NEXT ACTION: Do not only re-read NLE-26.md or STATUS.md. "
+    "Run a command, edit a source file, or update STATUS.md with a concrete result or blocker."
+)
+TOOL_RESULT_CAP = 1800
 
 
 def _message_text(msg: dict) -> str:
@@ -30,55 +38,224 @@ def _message_text(msg: dict) -> str:
             if isinstance(part, str):
                 parts.append(part)
             elif isinstance(part, dict):
-                parts.append(str(part.get("text") or ""))
+                parts.append(str(part.get("text") or part.get("content") or ""))
         return "\n".join(p for p in parts if p)
-    return ""
+    if content is None:
+        return ""
+    return str(content)
+
+
+def _normalize(messages: list) -> list[dict]:
+    """Turn user/assistant/tool/function messages into user|assistant text."""
+    out = []
+    skipped = 0
+    for msg in messages:
+        role = msg.get("role") or ""
+        text = _message_text(msg)
+        if role in ("tool", "function"):
+            name = msg.get("name") or msg.get("tool_name") or "tool"
+            tid = msg.get("tool_call_id") or ""
+            body = text.strip()
+            if len(body) > TOOL_RESULT_CAP:
+                body = body[:TOOL_RESULT_CAP] + "\n...[tool result truncated]..."
+            text = f"[tool result name={name} id={tid}]\n{body}"
+            role = "user"
+        elif role not in ("user", "assistant"):
+            skipped += 1
+            continue
+        if not text.strip():
+            # Keep assistant messages that only have tool_calls, as a short marker.
+            tcs = msg.get("tool_calls") or []
+            if tcs and role == "assistant":
+                names = []
+                for tc in tcs:
+                    fn = (tc or {}).get("function") or {}
+                    names.append(str(fn.get("name") or "tool"))
+                text = "[assistant requested tools: " + ", ".join(names[:8]) + "]"
+            else:
+                skipped += 1
+                continue
+        out.append({"role": role, "content": text})
+    return out, skipped
 
 
 def compact_messages(messages: list) -> tuple[list, dict]:
-    """Keep only user/assistant text that fits CFP_MAX_CHARS, newest first."""
-    usable = []
-    skipped = 0
-    for msg in messages:
-        role = msg.get("role")
-        if role not in ("user", "assistant"):
-            skipped += 1
-            continue
-        text = _message_text(msg)
-        if not text:
-            skipped += 1
-            continue
-        usable.append({"role": role, "content": text, "chars": len(text)})
-    sizes = [{"role": m["role"], "chars": m["chars"]} for m in usable]
-    total = sum(m["chars"] for m in usable)
-    kept_rev = []
-    budget = CFP_MAX_CHARS
-    for msg in reversed(usable):
+    """Fit conversation under CFP_MAX_CHARS, keep the task + recent tool results, append STICKY."""
+    usable, skipped = _normalize(messages)
+    sizes = [{"role": m["role"], "chars": len(m["content"])} for m in usable]
+    total = sum(s["chars"] for s in sizes)
+    sticky = {"role": "user", "content": STICKY}
+    budget = CFP_MAX_CHARS - len(STICKY) - 2
+
+    # Prefer the last real user instruction (not a tool-result wrapper).
+    last_instr = None
+    last_instr_idx = None
+    for i, msg in enumerate(usable):
+        if msg["role"] == "user" and not msg["content"].startswith("[tool result "):
+            last_instr = msg
+            last_instr_idx = i
+
+    kept_rev: list[dict] = []
+    # Walk newest-first, but pin the instruction if we have one.
+    for i, msg in reversed(list(enumerate(usable))):
+        if last_instr is not None and i == last_instr_idx:
+            continue  # added at the front later
+        text = msg["content"]
         if not kept_rev:
-            # Always keep the latest message, truncated from the front if needed.
-            text = msg["content"]
-            if len(text) > budget:
-                text = "\n...[truncated to fit Cloudflare Playground 6000-char cap]...\n" + text[-(budget - 80):]
+            if len(text) > max(400, budget - 800):
+                cap = max(400, budget - 800)
+                text = "\n...[truncated to fit Cloudflare Playground 6000-char cap]...\n" + text[-(cap - 80):]
             kept_rev.append({"role": msg["role"], "content": text})
-            budget -= len(_message_text(kept_rev[-1]))
+            budget -= len(text)
             continue
-        if len(msg["content"]) + 1 <= budget:
-            kept_rev.append({"role": msg["role"], "content": msg["content"]})
-            budget -= len(msg["content"]) + 1
+        if len(text) + 1 <= budget:
+            kept_rev.append({"role": msg["role"], "content": text})
+            budget -= len(text) + 1
         else:
             skipped += 1
+
     kept = list(reversed(kept_rev))
+    if last_instr is not None:
+        instr = last_instr["content"]
+        if len(instr) > max(600, budget):
+            cap = max(600, budget) if budget > 600 else 600
+            # Keep the end of the instruction (the action), not only the front.
+            instr = "\n...[instruction truncated]...\n" + instr[-(cap - 40):]
+            budget = max(0, budget - len(instr))
+        else:
+            budget -= len(instr)
+        kept = [{"role": "user", "content": instr}] + [
+            m for m in kept if m is not last_instr and m.get("content") != last_instr["content"]
+        ]
+        # If budget went negative because we forced 600, trim oldest non-instr messages.
+        while kept and sum(len(m["content"]) for m in kept) + len(STICKY) + 2 > CFP_MAX_CHARS:
+            # drop the oldest message after the instruction if possible
+            if len(kept) > 1:
+                kept.pop(1) if kept[0]["content"].endswith(instr[-40:] if len(instr) >= 40 else instr) or True else kept.pop(0)
+                # simpler: drop index 1 when present
+            else:
+                break
+        # Re-do trim more simply:
+        body = [kept[0]]
+        rest = kept[1:]
+        remain = CFP_MAX_CHARS - len(STICKY) - 2 - len(kept[0]["content"])
+        for m in rest:
+            if len(m["content"]) + 1 <= remain:
+                body.append(m)
+                remain -= len(m["content"]) + 1
+        kept = body
+
+    kept.append(sticky)
     info = {
         "in_messages": len(messages),
         "usable": len(usable),
         "kept": len(kept),
         "skipped": skipped,
         "in_chars": total,
-        "out_chars": sum(len(_message_text(m)) for m in kept),
+        "out_chars": sum(len(m["content"]) for m in kept),
         "sizes": sizes[:12],
+        "sticky": True,
     }
     return kept, info
 
+
+def _tool_id() -> str:
+    return "call_" + uuid.uuid4().hex[:16]
+
+
+def _as_args(obj) -> str:
+    if isinstance(obj, str):
+        return obj
+    try:
+        return json.dumps(obj, ensure_ascii=False)
+    except Exception:
+        return json.dumps({"value": str(obj)})
+
+
+def extract_tool_calls(text: str) -> tuple[str, list]:
+    """Lift common CFP text envelopes into OpenAI tool_calls. Conservative."""
+    if not text or not text.strip():
+        return text or "", []
+    original = text
+    calls: list[dict] = []
+
+    # tool_calls: [ {...} ]
+    m = re.search(r"tool_calls\s*:\s*(\[.*\])", text, re.S)
+    if m:
+        try:
+            arr = json.loads(m.group(1))
+            if isinstance(arr, list):
+                for item in arr:
+                    if not isinstance(item, dict):
+                        continue
+                    fn = item.get("function") or item
+                    name = fn.get("name") or item.get("name")
+                    args = fn.get("arguments") if isinstance(fn, dict) else item.get("arguments")
+                    if name:
+                        calls.append({"name": name, "arguments": _as_args(args if args is not None else {})})
+                if calls:
+                    text = (text[: m.start()] + text[m.end() :]).strip()
+        except Exception:
+            calls = []
+
+    # Bare JSON object or array with name+arguments
+    if not calls:
+        fence = re.search(r"```(?:json)?\s*(\{[\s\S]*?\}|\[[\s\S]*?\])\s*```", text)
+        raw = fence.group(1) if fence else None
+        if raw is None:
+            stripped = text.strip()
+            if stripped.startswith("{") or stripped.startswith("["):
+                raw = stripped
+        if raw:
+            try:
+                obj = json.loads(raw)
+            except Exception:
+                obj = None
+            items = obj if isinstance(obj, list) else [obj]
+            tmp = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                fn = item.get("function") or item
+                name = (fn or {}).get("name") if isinstance(fn, dict) else None
+                if not name:
+                    name = item.get("name")
+                if not name:
+                    continue
+                args = item.get("arguments")
+                if args is None and isinstance(fn, dict):
+                    args = fn.get("arguments")
+                if args is None:
+                    # flattened keys besides name
+                    args = {k: v for k, v in item.items() if k not in {"name", "function", "type", "id", "_nonce"}}
+                tmp.append({"name": name, "arguments": _as_args(args or {})})
+            if tmp:
+                calls = tmp
+                if fence:
+                    text = (text[: fence.start()] + text[fence.end() :]).strip()
+                else:
+                    text = ""
+
+    # <tool_call>name(k=v, ...)</tool_call> or <tool_call>name\n{json}</tool_call>
+    if not calls:
+        for tm in re.finditer(r"<tool_call>\s*([A-Za-z0-9_.-]+)\s*(?:\((.*?)\))?\s*(?:(\{.*?\})\s*)?</tool_call>", text, re.S):
+            name = tm.group(1)
+            args = {}
+            if tm.group(3):
+                try:
+                    args = json.loads(tm.group(3))
+                except Exception:
+                    args = {"raw": tm.group(3)}
+            elif tm.group(2):
+                for km in re.finditer(r'([A-Za-z0-9_]+)\s*=\s*"([^"]*)"', tm.group(2)):
+                    args[km.group(1)] = km.group(2)
+                if not args:
+                    args = {"raw": tm.group(2)}
+            calls.append({"name": name, "arguments": _as_args(args)})
+        if calls:
+            text = re.sub(r"<tool_call>[\s\S]*?</tool_call>", "", original).strip()
+
+    return text, calls
 
 
 def sse_pack(obj: dict) -> bytes:
@@ -97,19 +274,33 @@ def json_to_sse(payload: dict) -> bytes:
         base = {"id": mid, "object": "chat.completion.chunk", "created": created, "model": model}
         chunks.append(sse_pack({**base, "choices": [{"index": 0, "delta": {"role": role}, "finish_reason": None}]}))
         content = msg.get("content") or ""
+        tool_calls = msg.get("tool_calls") or []
+        parsed_text, parsed_calls = extract_tool_calls(content)
+        if parsed_calls and not tool_calls:
+            content = parsed_text
+            lifted = []
+            for i, c in enumerate(parsed_calls):
+                lifted.append({
+                    "id": _tool_id(),
+                    "type": "function",
+                    "function": {"name": c["name"], "arguments": c["arguments"]},
+                })
+            tool_calls = lifted
+            sys.stderr.write("proxy lifted_tool_calls %s\n" % json.dumps([c["name"] for c in parsed_calls]))
         if content:
             chunks.append(sse_pack({**base, "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": None}]}))
-        tool_calls = msg.get("tool_calls") or []
         for i, tc in enumerate(tool_calls):
             fn = (tc or {}).get("function") or {}
             delta_tc = {
                 "index": i,
-                "id": tc.get("id"),
+                "id": tc.get("id") or _tool_id(),
                 "type": tc.get("type") or "function",
                 "function": {"name": fn.get("name") or "", "arguments": fn.get("arguments") or ""},
             }
             chunks.append(sse_pack({**base, "choices": [{"index": 0, "delta": {"tool_calls": [delta_tc]}, "finish_reason": None}]}))
-        finish = (choices[0] or {}).get("finish_reason") or "stop"
+        finish = (choices[0] or {}).get("finish_reason") or ("tool_calls" if tool_calls else "stop")
+        if tool_calls and finish == "stop":
+            finish = "tool_calls"
         usage = payload.get("usage")
         final = {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}
         if usage:
@@ -123,7 +314,6 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt: str, *args) -> None:
-        # No headers, no authorization, no bodies.
         sys.stderr.write("proxy %s %s %s\n" % (self.command, self.path, self.address_string()))
 
     def _forward(self, coerce_stream: bool = True) -> None:
@@ -143,7 +333,7 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(payload.get("messages"), list):
                     kept, info = compact_messages(payload["messages"])
                     payload["messages"] = kept
-                    # tools are not implemented on CFP v1 and inflate some paths; drop them
+                    # CFP v1 is text-only; tools stay with Qwen via lifted text tool_calls.
                     payload.pop("tools", None)
                     payload.pop("tool_choice", None)
                     sys.stderr.write("proxy compact %s\n" % json.dumps(info, ensure_ascii=False))
@@ -166,7 +356,7 @@ class Handler(BaseHTTPRequestHandler):
             raw = e.read() or b""
             status = e.code
             resp_headers = {k.lower(): v for k, v in (e.headers.items() if e.headers else [])}
-        except URLError as e:
+        except URLError:
             msg = json.dumps({"error": {"message": "upstream unreachable", "type": "proxy_error"}}).encode()
             self.send_response(502)
             self.send_header("Content-Type", "application/json")

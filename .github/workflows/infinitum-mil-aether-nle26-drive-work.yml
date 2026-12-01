@@ -1,0 +1,190 @@
+name: infinitum-mil-aether-nle26-drive-work
+
+# Temporary dispatch-only: run priority-1 cargo test (not product code),
+# write STATUS.md, install the action-first Qwen loop + improved compacting
+# proxy, and resume the unattended build. Does not change deploy-yandex.yml.
+# Does not open ports. Never prints secrets.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  drive-work:
+    name: cargo test, STATUS.md, restart action-first loop
+    runs-on: [self-hosted, yandex-ru, russia-web]
+    timeout-minutes: 40
+    steps:
+      - name: Checkout NLE-26 scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/nle26
+          sparse-checkout-cone-mode: true
+      - name: Copy scripts, cargo test, resume loop
+        env:
+          SSH_KEY: ${{ secrets.YANDEX_INFINITUM_SSH }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SSH_KEY:-}" ]; then echo "missing required secrets"; exit 1; fi
+          umask 077
+          KEY=$(mktemp)
+          printf '%s\n' "$SSH_KEY" > "$KEY"
+          chmod 600 "$KEY"
+          cleanup() { rm -f "$KEY"; }
+          trap cleanup EXIT
+          SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=80)
+          STAGE=/tmp/nle26-drive-stage
+          rm -rf "$STAGE"; mkdir -p "$STAGE"
+          cp -a "$GITHUB_WORKSPACE/.github/nle26/." "$STAGE/"
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'mkdir -p /tmp/mil-nle26-stage /home/yc-user/aether-build/bin /home/yc-user/aether-build/state /home/yc-user/aether-build/logs'
+          scp -q "${SSH_OPTS[@]}" \
+            "$STAGE/cfp-nonstream-proxy.py" "$STAGE/qwen-loop.sh" \
+            "$STAGE/qwen-env.sh" "$STAGE/settings.json" \
+            yc-user@10.130.0.12:/tmp/mil-nle26-stage/
+          ssh "${SSH_OPTS[@]}" -o ServerAliveInterval=15 -o ServerAliveCountMax=80 yc-user@10.130.0.12 'bash -s' << 'REMOTE'
+          set -euo pipefail
+          umask 077
+          export PATH="$HOME/.npm-global/bin:$HOME/.local/node/bin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+          ROOT=/home/yc-user/aether-build
+          ts() { TZ=Europe/Moscow date '+%Y-%m-%d %H:%M:%S Europe/Moscow'; }
+          echo "DRIVE_START $(ts)"
+          awk '/MemTotal:|MemAvailable:|SwapFree:/ {print}' /proc/meminfo
+          df -hT /
+
+          echo "---- confirm previous one-shot pattern (sanitized tail) ----"
+          if [ -f "$ROOT/logs/qwen-loop.log" ]; then
+            # count short exits; do not dump secrets
+            echo "prior_turn_exits=$(grep -cE 'TURN_EXIT=|FIRST_TURN_EXIT=|CONTINUE_TURN_EXIT=' "$ROOT/logs/qwen-loop.log" || true)"
+            grep -E 'QWEN_TURN=|TURN_EXIT=|FIRST_TURN_EXIT=|CONTINUE_TURN_EXIT=|I.ll start by reading|cat /home/yc-user/aether-build/briefs' "$ROOT/logs/qwen-loop.log" | tail -n 40 \
+              | sed -E 's/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g'
+          fi
+
+          echo "---- stop qwen loop for cargo test (save RAM) ----"
+          systemctl --user stop aether-qwen-code.service || true
+          sleep 2
+          echo "SERVICE_STOPPED=$(systemctl --user is-active aether-qwen-code.service || true)"
+
+          # Install updated proxy + loop first so they are ready after tests
+          bash -n /tmp/mil-nle26-stage/qwen-loop.sh
+          python3 -m py_compile /tmp/mil-nle26-stage/cfp-nonstream-proxy.py
+          cp -a /tmp/mil-nle26-stage/cfp-nonstream-proxy.py "$ROOT/bin/cfp-nonstream-proxy.py"
+          chmod 755 "$ROOT/bin/cfp-nonstream-proxy.py"
+          cp -a /tmp/mil-nle26-stage/qwen-loop.sh "$ROOT/bin/qwen-loop.sh"
+          chmod 700 "$ROOT/bin/qwen-loop.sh"
+          if [ -f /tmp/mil-nle26-stage/qwen-env.sh ]; then
+            cp -a /tmp/mil-nle26-stage/qwen-env.sh "$ROOT/bin/qwen-env.sh"
+            chmod 700 "$ROOT/bin/qwen-env.sh"
+          fi
+          systemctl --user restart cfp-nonstream-proxy.service
+          sleep 1
+          systemctl --user is-active cfp-nonstream-proxy.service
+          ss -ltn | grep -E '20128|20129'
+
+          # cargo test (priority 1). Not product-code writing.
+          # shellcheck disable=SC1091
+          source "$ROOT/bin/qwen-env.sh"
+          export CARGO_BUILD_JOBS=1
+          export CARGO_TERM_COLOR=never
+          export CARGO_INCREMENTAL=0
+          mkdir -p "$ROOT/logs"
+          CARGO_LOG="$ROOT/logs/cargo-test-core.log"
+          echo "CARGO_TEST_START $(ts)"
+          set +e
+          ( cd "$ROOT/aether/core" && timeout 25m cargo test ) >"$CARGO_LOG" 2>&1
+          cargo_rc=$?
+          set -e
+          echo "CARGO_TEST_EXIT=$cargo_rc $(ts)"
+          echo "---- cargo test summary (tail) ----"
+          tail -n 60 "$CARGO_LOG"
+          echo "---- cargo test head ----"
+          head -n 20 "$CARGO_LOG"
+          awk '/MemAvailable:|SwapFree:/ {print}' /proc/meminfo
+          df -hT /
+          # classify
+          if [ "$cargo_rc" -eq 0 ]; then cargo_result="PASS"; elif [ "$cargo_rc" -eq 124 ]; then cargo_result="TIMEOUT after 25m"; else cargo_result="FAIL exit $cargo_rc"; fi
+          echo "CARGO_RESULT=$cargo_result"
+
+          # Starter / updated STATUS.md (outside the git work tree)
+          SHA=$(git -C "$ROOT/aether" rev-parse HEAD)
+          BRANCH=$(git -C "$ROOT/aether" branch --show-current)
+          NOW=$(ts)
+          cat > "$ROOT/state/STATUS.md" << STATUS
+          # NLE-26 STATUS
+
+          Updated: ${NOW}
+
+          - Host: Infinitum MIL (guest hostname may be infinitum-odin)
+          - Branch: ${BRANCH} at ${SHA}
+          - Working tree at this stamp: see \`git status\` on the VM
+          - Model path: Qwen Code 0.29.1 -> loopback non-stream proxy 127.0.0.1:20129 -> OmniRoute 127.0.0.1:20128 -> cfp/moonshotai/kimi-k2.6 (free). Chrome wrapper unchanged. Ports 22 and 20128 were not opened.
+
+          ## Priority 1: cargo test (core)
+
+          Command: \`cd /home/yc-user/aether-build/aether/core && CARGO_BUILD_JOBS=1 timeout 25m cargo test\`
+          Started and finished around ${NOW}.
+          Result: ${cargo_result}
+          Full log: /home/yc-user/aether-build/logs/cargo-test-core.log
+
+          \`\`\`
+          $(tail -n 40 "$CARGO_LOG" | sed -E 's/[Bb]earer [A-Za-z0-9._-]+/***REDACTED***/g')
+          \`\`\`
+
+          Android assembleDebug: SKIPPED (no NDK/Java; do not download SDKs).
+          Web WASM: not run yet.
+
+          ## Next required action (for Qwen Code)
+
+          Do not only re-read NLE-26.md or this STATUS.md.
+          If cargo test passed, implement Talk gaps (durable offline delivery, browser receipts, voice/video/PTT) in Aether using the Rust core and Noise XX + ML-KEM-768. Do not use FabriC's ratchet, do not restyle the UI, keep commercial features gated off in MIL builds.
+          If cargo test failed or timed out, diagnose and fix test failures in this branch if RAM/disk allow, then re-run \`CARGO_BUILD_JOBS=1 cargo test\` in core/.
+          Update this file after each concrete action. Commit locally on feat/aether-full-build when a coherent unit is complete. No secrets in git. Do not merge PRs or push to main.
+          STATUS
+          # The heredoc above may have been indented with spaces because of SSH/YAML.
+          # Rewrite without leading indent if needed.
+          python3 - << 'PY'
+          from pathlib import Path
+          p=Path("/home/yc-user/aether-build/state/STATUS.md")
+          lines=p.read_text().splitlines()
+          # strip a common leading indent of 10 spaces if present on most lines
+          stripped=[]
+          for ln in lines:
+              if ln.startswith("          "):
+                  stripped.append(ln[10:])
+              else:
+                  stripped.append(ln)
+          p.write_text("\n".join(stripped)+"\n")
+          print("STATUS_BYTES", p.stat().st_size)
+          PY
+          echo "---- STATUS.md ----"
+          sed -n '1,80p' "$ROOT/state/STATUS.md"
+
+          # Fresh Qwen session (do not continue the brief-reread sessions)
+          rm -f "$ROOT/state/session-started" "$ROOT/state/first-turn-done" "$ROOT/state/last-turn.txt" "$ROOT/state/last-turn.raw"
+          systemctl --user daemon-reload
+          systemctl --user reset-failed aether-qwen-code.service 2>/dev/null || true
+          systemctl --user restart aether-qwen-code.service
+          sleep 4
+          echo "SERVICE_STARTED=$(systemctl --user is-active aether-qwen-code.service)"
+          systemctl --user is-active cfp-nonstream-proxy.service
+          echo "---- wait 110s for a turn that does more than re-read ----"
+          sleep 110
+          echo "---- service ----"
+          systemctl --user status aether-qwen-code.service --no-pager -l | head -18
+          pgrep -af 'qwen-loop|qwen |cargo |rustc ' | sed -E 's/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g' | cut -c1-300 || true
+          echo "---- new log tail ----"
+          # show only the newest turn if possible
+          sed -E 's/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g' "$ROOT/logs/qwen-loop.log" | tail -n 80
+          echo "---- last-turn excerpt ----"
+          if [ -f "$ROOT/state/last-turn.txt" ]; then sed -E 's/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g' "$ROOT/state/last-turn.txt" | tail -n 40; else echo "last-turn.txt not yet"; fi
+          echo "---- git ----"
+          git -C "$ROOT/aether" branch --show-current
+          git -C "$ROOT/aether" status -sb
+          git -C "$ROOT/aether" log --oneline -3
+          awk '/MemAvailable:|SwapFree:/ {print}' /proc/meminfo
+          df -hT /
+          ss -ltn | grep -E '20128|20129'
+          echo "DRIVE_DONE $(ts)"
+          REMOTE
+          echo "DRIVE_JOB_DONE"
