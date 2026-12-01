@@ -1,0 +1,54 @@
+name: infinitum-mil-aether-nle26-cfp-diagnose
+
+# Temporary dispatch-only: diagnose and recover the free CFP/OmniRoute 502
+# path on Infinitum MIL. Does not change deploy-yandex.yml. Does not open
+# ports. Never prints secrets. Leaves qwen-loop running with 502 backoff.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    name: diagnose and recover free CFP path
+    runs-on: [self-hosted, yandex-ru, russia-web]
+    timeout-minutes: 20
+    steps:
+      - name: Checkout NLE-26 scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/nle26
+          sparse-checkout-cone-mode: true
+      - name: Check mil-http-proxy on russia-web, then diagnose MIL
+        env:
+          SSH_KEY: ${{ secrets.YANDEX_INFINITUM_SSH }}
+        run: |
+          set -euo pipefail
+          echo "---- mil-http-proxy on russia-web ----"
+          systemctl is-active mil-http-proxy.service 2>/dev/null || echo "mil-http-proxy.service=$(systemctl is-active mil-http-proxy.service 2>/dev/null || echo unknown)"
+          ss -ltn 2>/dev/null | grep 8888 || netstat -ltn 2>/dev/null | grep 8888 || true
+          if ! ss -ltn 2>/dev/null | grep -q ':8888'; then
+            echo "MIL_HTTP_PROXY_DOWN attempting start"
+            sudo systemctl start mil-http-proxy.service 2>/dev/null || systemctl start mil-http-proxy.service 2>/dev/null || true
+            sleep 2
+            systemctl is-active mil-http-proxy.service 2>/dev/null || true
+            ss -ltn 2>/dev/null | grep 8888 || true
+          else
+            echo "MIL_HTTP_PROXY_LISTEN=ok"
+          fi
+          if [ -z "${SSH_KEY:-}" ]; then echo "missing required secrets"; exit 1; fi
+          umask 077
+          KEY=$(mktemp)
+          printf '%s\n' "$SSH_KEY" > "$KEY"
+          chmod 600 "$KEY"
+          cleanup() { rm -f "$KEY"; }
+          trap cleanup EXIT
+          SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=40)
+          NLE="$GITHUB_WORKSPACE/.github/nle26"
+          bash -n "$NLE/remote-cfp-diagnose.sh"
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'mkdir -p /tmp/mil-nle26-stage'
+          scp -q "${SSH_OPTS[@]}" "$NLE/remote-cfp-diagnose.sh" yc-user@10.130.0.12:/tmp/mil-nle26-stage/remote-cfp-diagnose.sh
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'bash /tmp/mil-nle26-stage/remote-cfp-diagnose.sh'
+          echo "CFP_DIAGNOSE_JOB_DONE"
