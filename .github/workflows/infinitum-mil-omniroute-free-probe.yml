@@ -1,0 +1,607 @@
+name: infinitum-mil-omniroute-free-probe
+
+# Temporary dispatch-only job to configure OmniRoute on Infinitum MIL
+# so auto/coding uses free models only, then run a chat-completions probe.
+# Do not trigger on pull_request. Does not change deploy-yandex.yml.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: configure free models and probe
+    runs-on: [self-hosted, yandex-ru, russia-web]
+    timeout-minutes: 25
+    steps:
+      - name: Configure free-only routing and probe chat completions
+        env:
+          SSH_KEY: ${{ secrets.YANDEX_INFINITUM_SSH }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SSH_KEY:-}" ]; then
+            echo "missing required secrets"
+            exit 1
+          fi
+          umask 077
+          KEY=$(mktemp)
+          printf '%s\n' "$SSH_KEY" > "$KEY"
+          chmod 600 "$KEY"
+          cleanup() { rm -f "$KEY"; }
+          trap cleanup EXIT
+          SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
+
+          PROXY_IP=$(ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 | head -n1)
+          PROXY_PORT=8888
+          if [ -z "$PROXY_IP" ]; then
+            echo "could not detect russia-web internal IPv4"
+            exit 1
+          fi
+          echo "russia-web internal IP is $PROXY_IP"
+
+          ADMIN_HOST=""
+          for h in 127.0.0.1 10.131.0.24; do
+            if ssh "${SSH_OPTS[@]}" "yc-user@${h}" 'echo ok && sudo -n true' >/tmp/admin-ssh-test 2>&1; then
+              ADMIN_HOST="$h"
+              break
+            fi
+          done
+          if [ -z "$ADMIN_HOST" ]; then
+            echo "could not SSH as yc-user to russia-web"
+            cat /tmp/admin-ssh-test || true
+            exit 1
+          fi
+          echo "russia-web yc-user SSH via $ADMIN_HOST"
+
+          if ! ssh "${SSH_OPTS[@]}" "yc-user@${ADMIN_HOST}" 'systemctl --user is-active mil-http-proxy.service' >/dev/null 2>&1; then
+            echo "proxy is not active"
+            ssh "${SSH_OPTS[@]}" "yc-user@${ADMIN_HOST}" 'systemctl --user --no-pager --full status mil-http-proxy.service' || true
+            exit 1
+          fi
+          echo "proxy is active"
+
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 "PROXY_IP='$PROXY_IP' PROXY_PORT='$PROXY_PORT' bash -s" <<'REMOTE'
+          set -euo pipefail
+          redact() { sed -E 's/(sk-[A-Za-z0-9._-]+|Bearer [A-Za-z0-9._-]+|or-[A-Za-z0-9._-]+|omni[_-][A-Za-z0-9._-]+|-----BEGIN[^-]+-----|-----END[^-]+-----)/[redacted]/g'; }
+          echo "host=$(hostname) user=$(whoami)"
+          export PATH="/usr/local/bin:$PATH"
+          hash -r
+          test -x /usr/local/bin/omniroute
+          echo "omniroute=$(command -v omniroute) $(omniroute --version 2>/dev/null | redact || true)"
+
+          PROXY_URL="http://${PROXY_IP}:${PROXY_PORT}"
+          echo "Using outbound proxy $PROXY_URL"
+          export http_proxy="$PROXY_URL" https_proxy="$PROXY_URL" HTTP_PROXY="$PROXY_URL" HTTPS_PROXY="$PROXY_URL"
+          export no_proxy="127.0.0.1,localhost,10.0.0.0/8" NO_PROXY="127.0.0.1,localhost,10.0.0.0/8"
+
+          if ! curl -sf --max-time 5 http://127.0.0.1:20128/api/monitoring/health >/dev/null 2>&1; then
+            echo "OmniRoute health check failed"
+            curl -sS --max-time 5 http://127.0.0.1:20128/api/monitoring/health || true
+            echo
+            exit 1
+          fi
+          echo "OmniRoute health ok"
+          curl -sS --max-time 5 http://127.0.0.1:20128/api/monitoring/health; echo
+
+          echo "===== listen address for 20128 ====="
+          ss -ltn | awk 'NR==1 || /:20128/'
+          if ss -ltn | awk '$4 ~ /:20128$/ && $4 !~ /^127\.0\.0\.1:|^\[::1\]:/ {found=1} END{exit !found}'; then
+            echo "Bind is not loopback-only; setting OMNIROUTE_SERVER_HOST=127.0.0.1"
+            UNIT="$HOME/.config/systemd/user/omniroute.service"
+            mkdir -p "$HOME/.config/systemd/user"
+            if [ -f "$UNIT" ]; then
+              grep -q 'OMNIROUTE_SERVER_HOST=' "$UNIT" || sed -i '/\[Service\]/a Environment=OMNIROUTE_SERVER_HOST=127.0.0.1' "$UNIT" || true
+              if grep -q 'OMNIROUTE_SERVER_HOST=' "$UNIT"; then
+                sed -i 's/Environment=OMNIROUTE_SERVER_HOST=.*/Environment=OMNIROUTE_SERVER_HOST=127.0.0.1/' "$UNIT" || true
+              fi
+              systemctl --user daemon-reload || true
+              systemctl --user restart omniroute.service || /usr/local/bin/omniroute serve --headless --port 20128 --daemon || true
+              ok=0
+              for i in $(seq 1 30); do
+                if curl -sf --max-time 3 http://127.0.0.1:20128/api/monitoring/health >/dev/null 2>&1; then
+                  echo "health ok after restart (${i})"
+                  ok=1
+                  break
+                fi
+                sleep 2
+              done
+              if [ "$ok" != 1 ]; then
+                echo "HEALTH FAILED after bind change"
+                exit 1
+              fi
+            fi
+            echo "===== listen address after bind fix ====="
+            ss -ltn | awk 'NR==1 || /:20128/'
+          else
+            echo "Bind is loopback-only"
+          fi
+
+          echo "===== providers available: category noauth ====="
+          /usr/local/bin/omniroute providers available --category noauth 2>&1 | redact || true
+          echo "===== providers available: category free ====="
+          /usr/local/bin/omniroute providers available --category free 2>&1 | redact || true
+          echo "===== providers available json (noauth+free) ====="
+          /usr/local/bin/omniroute providers available --category noauth --json > /tmp/or-noauth.json 2>/tmp/or-noauth.err || true
+          /usr/local/bin/omniroute providers available --category free --json > /tmp/or-free.json 2>/tmp/or-free.err || true
+          redact < /tmp/or-noauth.err || true
+          redact < /tmp/or-free.err || true
+
+          echo "===== configured providers before ====="
+          /usr/local/bin/omniroute providers list 2>&1 | redact || true
+
+          echo "===== providers add help (flags only) ====="
+          /usr/local/bin/omniroute providers add --help 2>&1 | redact || true
+
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+
+          SKIP_IDS = {
+              "dolphin", "xai", "x-ai", "grok", "grok-xai", "llama-server",
+              "llamacpp", "llama-cpp", "mlx-qwen", "mlx-gemma", "mlx",
+              "qwen-cloud", "qwen-cloud-token-plan", "kiro", "kr",
+          }
+          SKIP_SUBSTR = (
+              "dolphin", "xai", "grok", "llama-server", "mlx-qwen", "mlx-gemma",
+              "qwen-cloud", "token-plan",
+          )
+
+          def load(path):
+              try:
+                  return json.load(open(path))
+              except Exception as e:
+                  print(f"catalog_parse {path}: {type(e).__name__}")
+                  return None
+
+          def rows(data):
+              if data is None:
+                  return []
+              if isinstance(data, list):
+                  return data
+              if isinstance(data, dict):
+                  for key in ("providers", "data", "items", "available"):
+                      val = data.get(key)
+                      if isinstance(val, list):
+                          return val
+              return []
+
+          def pid(row):
+              if not isinstance(row, dict):
+                  return ""
+              return str(row.get("id") or row.get("provider") or row.get("providerId") or "").strip().lower()
+
+          def tos_avoid(row):
+              blob = json.dumps(row, default=str).lower()
+              if '"tos": "avoid"' in blob or '"tos":"avoid"' in blob:
+                  return True
+              if "tosavoid" in blob.replace("_", "").replace("-", ""):
+                  if "avoid" in blob:
+                      return True
+              flags = row.get("tos") or row.get("tosFlag") or row.get("tos_flag") or ""
+              return str(flags).lower() == "avoid"
+
+          def is_skipped(row):
+              ident = pid(row)
+              name = str(row.get("name") or "").lower()
+              if ident in SKIP_IDS:
+                  return "explicit_skip"
+              for s in SKIP_SUBSTR:
+                  if s in ident or s in name:
+                      return f"name_skip:{s}"
+              if tos_avoid(row):
+                  return "tos_avoid"
+              cat = str(row.get("category") or row.get("authType") or row.get("type") or "").lower()
+              # Prefer noauth / keyless; allow free catalog entries only when no credential is required.
+              auth = str(row.get("auth") or row.get("authType") or row.get("credential") or "").lower()
+              keyless = row.get("keyless") or row.get("noAuth") or row.get("noauth") or row.get("hasFree")
+              if "oauth" in cat or "oauth" in auth:
+                  return "oauth"
+              if cat in ("api-key", "apikey") and not (
+                  row.get("keyOptional") or row.get("optionalKey") or row.get("allowNoCredential")
+                  or auth in ("none", "optional", "noauth", "no-auth", "keyless")
+              ):
+                  # still include if category is free/noauth
+                  if cat not in ("noauth", "no-auth", "free", "keyless"):
+                      return "needs_key"
+              return None
+
+          seen = {}
+          for path, label in (("/tmp/or-noauth.json", "noauth"), ("/tmp/or-free.json", "free")):
+              for row in rows(load(path)):
+                  ident = pid(row)
+                  if not ident:
+                      continue
+                  rec = seen.setdefault(ident, {"id": ident, "name": row.get("name"), "sources": [], "row": row})
+                  rec["sources"].append(label)
+                  rec["row"] = row
+
+          print("catalog_ids", len(seen))
+          addable = []
+          for ident, rec in sorted(seen.items()):
+              reason = is_skipped(rec["row"])
+              sources = ",".join(rec["sources"])
+              name = rec.get("name") or ""
+              if reason:
+                  print(f"skip {ident} name={name} sources={sources} reason={reason}")
+              else:
+                  # Only auto-add noauth/keyless entries; free+key stays as inventory.
+                  src = set(rec["sources"])
+                  row = rec["row"]
+                  cat = str(row.get("category") or "").lower()
+                  if "noauth" in src or cat in ("noauth", "no-auth", "keyless") or row.get("keyless") or row.get("noAuth"):
+                      print(f"addable {ident} name={name} sources={sources}")
+                      addable.append(ident)
+                  else:
+                      print(f"inventory_only {ident} name={name} sources={sources} reason=not_noauth")
+
+          # Always try pollinations first if present or even if catalog parse failed.
+          if "pollinations" not in addable:
+              addable.insert(0, "pollinations")
+              print("addable pollinations name=Pollinations sources=fallback")
+          # de-dupe preserve order
+          out = []
+          for i in addable:
+              if i not in out:
+                  out.append(i)
+          open("/tmp/or-addable.txt", "w").write("\n".join(out) + "\n")
+          print("addable_count", len(out))
+          PY
+
+          echo "===== adding keyless providers ====="
+          if [ -s /tmp/or-addable.txt ]; then
+            while IFS= read -r prov; do
+              [ -z "$prov" ] && continue
+              echo "ADD_START $prov"
+              # Official 3.8.54 flags: --no-credential / --allow-no-credential, --yes, --json
+              if /usr/local/bin/omniroute providers add "$prov" --no-credential --yes --json >/tmp/or-add-out.json 2>/tmp/or-add-err.txt; then
+                echo "ADD_OK $prov"
+              else
+                echo "ADD_RETRY $prov --allow-no-credential"
+                if /usr/local/bin/omniroute providers add "$prov" --allow-no-credential --yes --json >/tmp/or-add-out.json 2>/tmp/or-add-err.txt; then
+                  echo "ADD_OK $prov"
+                else
+                  echo "ADD_FAIL $prov"
+                fi
+              fi
+              redact < /tmp/or-add-err.txt || true
+              python3 - <<'PY' || true
+          import json
+          try:
+              data=json.load(open("/tmp/or-add-out.json"))
+              if isinstance(data, dict):
+                  conn=data.get("connection") or data
+                  print("add_result", {
+                      "id": conn.get("id") or data.get("id"),
+                      "provider": conn.get("provider") or data.get("provider"),
+                      "name": conn.get("name") or data.get("name"),
+                      "ok": True,
+                  })
+              else:
+                  print("add_result_type", type(data).__name__)
+          except Exception as e:
+              # maybe not json
+              txt=open("/tmp/or-add-out.json","r",errors="replace").read().strip()
+              print("add_stdout_nonjson", type(e).__name__, txt[:300])
+          PY
+            done < /tmp/or-addable.txt
+          else
+            echo "no addable providers from catalog; will still try pollinations"
+            /usr/local/bin/omniroute providers add pollinations --no-credential --yes --json 2>&1 | redact || true
+          fi
+
+          echo "===== configured providers after ====="
+          /usr/local/bin/omniroute providers list --json > /tmp/or-configured.json 2>/tmp/or-configured.err || true
+          redact < /tmp/or-configured.err || true
+          /usr/local/bin/omniroute providers list 2>&1 | redact || true
+
+          python3 - <<'PY'
+          import json
+          try:
+              data=json.load(open("/tmp/or-configured.json"))
+          except Exception as e:
+              print("configured_parse", type(e).__name__)
+              raise SystemExit(0)
+          rows=data if isinstance(data, list) else data.get("providers") or data.get("data") or data.get("connections") or []
+          print("configured_count", len(rows) if isinstance(rows, list) else "n/a")
+          if isinstance(rows, list):
+              for row in rows:
+                  if not isinstance(row, dict):
+                      continue
+                  print("configured", {
+                      "id": row.get("id"),
+                      "provider": row.get("provider") or row.get("providerId"),
+                      "name": row.get("name"),
+                      "authType": row.get("authType") or row.get("category"),
+                      "active": row.get("active") if "active" in row else row.get("enabled"),
+                  })
+          PY
+
+          echo "===== ensure local OmniRoute API key (never printed) ====="
+          umask 077
+          mkdir -p ~/.infinitum-secrets
+          chmod 700 ~/.infinitum-secrets
+          KEYFILE=~/.infinitum-secrets/OMNIROUTE_API_KEY
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error, pathlib
+
+          keyfile = pathlib.Path.home() / ".infinitum-secrets" / "OMNIROUTE_API_KEY"
+          keyfile.parent.mkdir(mode=0o700, exist_ok=True)
+
+          def save_key(value):
+              if not value or not str(value).strip():
+                  return False
+              tmp = keyfile.with_suffix(".tmp")
+              tmp.write_text(str(value).strip() + "\n")
+              tmp.chmod(0o600)
+              tmp.replace(keyfile)
+              keyfile.chmod(0o600)
+              return True
+
+          if keyfile.exists() and keyfile.stat().st_size > 0:
+              print("keyfile_present yes")
+              raise SystemExit(0)
+
+          def req(method, url, body=None, headers=None, timeout=20):
+              data = None if body is None else json.dumps(body).encode()
+              h = {"Accept": "application/json", "Content-Type": "application/json"}
+              if headers:
+                  h.update(headers)
+              r = urllib.request.Request(url, data=data, headers=h, method=method)
+              try:
+                  with urllib.request.urlopen(r, timeout=timeout) as resp:
+                      raw = resp.read()
+                      return resp.status, raw, dict(resp.headers)
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read(), dict(e.headers)
+
+          def extract_key(payload):
+              if not isinstance(payload, dict):
+                  return None, None, None
+              for obj in (payload, payload.get("key") if isinstance(payload.get("key"), dict) else None, payload.get("data") if isinstance(payload.get("data"), dict) else None):
+                  if not isinstance(obj, dict):
+                      continue
+                  for k in ("key", "apiKey", "token", "secret", "value", "plaintext", "rawKey"):
+                      v = obj.get(k)
+                      if isinstance(v, str) and len(v) >= 8:
+                          return v, obj.get("id") or payload.get("id"), obj.get("name") or payload.get("name")
+              # sometimes the whole payload is {key: "string"}
+              return None, payload.get("id"), payload.get("name")
+
+          # Management login if needed, using the already-installed dashboard password.
+          pw_path = pathlib.Path.home() / ".infinitum-secrets" / "DASHBOARD_PASSWORD"
+          headers = {}
+          cookie = None
+          if pw_path.exists():
+              password = pw_path.read_text().strip()
+              for path in ("/api/auth/login", "/api/login", "/api/session"):
+                  status, raw, hdrs = req("POST", "http://127.0.0.1:20128" + path, {"password": password, "username": "admin"})
+                  print(f"login_attempt path={path} http={status}")
+                  if status and 200 <= status < 300:
+                      # capture cookie only, never body
+                      setc = hdrs.get("Set-Cookie") or hdrs.get("set-cookie")
+                      if setc:
+                          cookie = setc.split(";", 1)[0]
+                          headers["Cookie"] = cookie
+                          print("login_cookie yes")
+                      try:
+                          body = json.loads(raw.decode() or "{}")
+                      except Exception:
+                          body = {}
+                      tok = None
+                      if isinstance(body, dict):
+                          for k in ("token", "accessToken", "cliToken"):
+                              if isinstance(body.get(k), str):
+                                  tok = body[k]
+                                  break
+                      if tok:
+                          headers["Authorization"] = "Bearer " + tok
+                          print("login_token yes")
+                      break
+
+          status, raw, _ = req("POST", "http://127.0.0.1:20128/api/keys", {"name": "mil-free-probe"}, headers)
+          print("keys_create_http", status)
+          payload = None
+          try:
+              payload = json.loads(raw.decode() or "{}")
+          except Exception:
+              print("keys_create_body_nonjson", len(raw or b""))
+          key, kid, kname = extract_key(payload or {})
+          if key and save_key(key):
+              print("key_created yes")
+              print("key_meta", {"id": kid, "name": kname})
+          else:
+              print("key_created no")
+              # Do not print body; only keys present
+              if isinstance(payload, dict):
+                  print("keys_create_fields", sorted(list(payload.keys()))[:20])
+          PY
+
+          if [ ! -s ~/.infinitum-secrets/OMNIROUTE_API_KEY ]; then
+            echo "KEY_MISSING: could not create or find an OmniRoute API key"
+          else
+            echo "KEY_READY (file present, value not printed)"
+          fi
+
+          AUTH_HEADER_FILE=$(mktemp)
+          if [ -s ~/.infinitum-secrets/OMNIROUTE_API_KEY ]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          key = Path.home().joinpath(".infinitum-secrets/OMNIROUTE_API_KEY").read_text().strip()
+          Path("/tmp/or-auth-header").write_text("Authorization: Bearer " + key + "\n")
+          import os
+          os.chmod("/tmp/or-auth-header", 0o600)
+          print("auth_header_ready yes")
+          PY
+          fi
+
+          echo "===== GET /v1/models ====="
+          if [ -s /tmp/or-auth-header ]; then
+            code=$(curl -sS -o /tmp/models.json -w '%{http_code}' --max-time 20 -H @"/tmp/or-auth-header" http://127.0.0.1:20128/v1/models || echo fail)
+          else
+            code=$(curl -sS -o /tmp/models.json -w '%{http_code}' --max-time 20 http://127.0.0.1:20128/v1/models || echo fail)
+          fi
+          echo "GET /v1/models HTTP $code"
+          python3 - <<'PY' || true
+          import json
+          try:
+              data=json.load(open("/tmp/models.json"))
+              ids=[]
+              if isinstance(data, dict) and isinstance(data.get("data"), list):
+                  ids=[m.get("id") for m in data["data"] if isinstance(m, dict)]
+              print("model_count", len(ids))
+              for i in ids[:80]:
+                  print("model", i)
+          except Exception as e:
+              print("models_parse", type(e).__name__)
+          PY
+
+          echo "===== provider tests (configured) ====="
+          /usr/local/bin/omniroute providers test-all --json > /tmp/or-test-all.json 2>/tmp/or-test-all.err || true
+          redact < /tmp/or-test-all.err || true
+          python3 - <<'PY' || true
+          import json
+          try:
+              data=json.load(open("/tmp/or-test-all.json"))
+          except Exception as e:
+              print("test_all_parse", type(e).__name__)
+              raise SystemExit(0)
+          rows=data if isinstance(data, list) else data.get("results") or data.get("providers") or data.get("data") or [data]
+          for row in rows:
+              if not isinstance(row, dict):
+                  continue
+              safe={k:row.get(k) for k in ("id","provider","name","ok","success","status","error","latencyMs","model") if k in row or True}
+              # drop anything that looks like a secret
+              for k in list(safe):
+                  v=safe[k]
+                  if isinstance(v, str) and (v.startswith("sk-") or v.startswith("Bearer ") or len(v)>200):
+                      safe[k]="[redacted]"
+              print("provider_test", {k:v for k,v in safe.items() if v is not None})
+          PY
+
+          echo "===== chat-completions probe ====="
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error, pathlib, time
+
+          def redact_text(s):
+              import re
+              return re.sub(r"(sk-[A-Za-z0-9._-]+|Bearer [A-Za-z0-9._-]+|or-[A-Za-z0-9._-]+|omni[_-][A-Za-z0-9._-]+)", "[redacted]", s or "")
+
+          keyfile = pathlib.Path.home() / ".infinitum-secrets" / "OMNIROUTE_API_KEY"
+          headers = {"Content-Type": "application/json", "Accept": "application/json"}
+          if keyfile.exists():
+              key = keyfile.read_text().strip()
+              if key:
+                  headers["Authorization"] = "Bearer " + key
+
+          models_ids = []
+          try:
+              data = json.load(open("/tmp/models.json"))
+              if isinstance(data, dict) and isinstance(data.get("data"), list):
+                  models_ids = [m.get("id") for m in data["data"] if isinstance(m, dict) and m.get("id")]
+          except Exception:
+              pass
+
+          # Prefer official free coding route, then auto/coding, then a concrete free model id.
+          candidates = ["auto/coding:free", "auto/coding", "auto"]
+          for mid in models_ids:
+              s = str(mid).lower()
+              if mid in candidates:
+                  continue
+              if "auto/" in s and "free" in s:
+                  candidates.append(mid)
+          for mid in models_ids:
+              s = str(mid).lower()
+              if any(x in s for x in ("pollinations", "opencode", "horde", "unclose", "free")):
+                  if mid not in candidates:
+                      candidates.append(mid)
+
+          def post(model):
+              body = {
+                  "model": model,
+                  "messages": [{"role": "user", "content": "Reply with the single word pong."}],
+                  "max_tokens": 32,
+                  "temperature": 0,
+              }
+              req = urllib.request.Request(
+                  "http://127.0.0.1:20128/v1/chat/completions",
+                  data=json.dumps(body).encode(),
+                  headers=headers,
+                  method="POST",
+              )
+              t0 = time.time()
+              try:
+                  with urllib.request.urlopen(req, timeout=180) as resp:
+                      raw = resp.read()
+                      hdrs = dict(resp.headers)
+                      status = resp.status
+              except urllib.error.HTTPError as e:
+                  raw = e.read()
+                  hdrs = dict(e.headers)
+                  status = e.code
+              except Exception as e:
+                  return {"model_requested": model, "error": type(e).__name__, "error_msg": redact_text(str(e))[:300]}
+              elapsed = round(time.time() - t0, 2)
+              payload = None
+              try:
+                  payload = json.loads(raw.decode("utf-8", "replace") or "{}")
+              except Exception:
+                  payload = None
+              snippet = ""
+              used = None
+              if isinstance(payload, dict):
+                  used = payload.get("model")
+                  choices = payload.get("choices") or []
+                  if choices and isinstance(choices[0], dict):
+                      msg = choices[0].get("message") or {}
+                      snippet = (msg.get("content") or choices[0].get("text") or "")
+                      if not snippet and isinstance(choices[0].get("delta"), dict):
+                          snippet = choices[0]["delta"].get("content") or ""
+              interesting = {}
+              for hk, hv in hdrs.items():
+                  l = hk.lower()
+                  if l.startswith("x-omniroute") or l in ("x-request-id", "x-model", "x-provider"):
+                      interesting[hk] = redact_text(str(hv))[:200]
+              err = None
+              if isinstance(payload, dict):
+                  err = payload.get("error")
+                  if isinstance(err, dict):
+                      err = {k: redact_text(str(err.get(k)))[:300] for k in list(err)[:8]}
+                  elif err is not None:
+                      err = redact_text(str(err))[:300]
+              out = {
+                  "model_requested": model,
+                  "http_status": status,
+                  "elapsed_s": elapsed,
+                  "model_used": used,
+                  "headers": interesting,
+                  "snippet": redact_text(str(snippet))[:240],
+                  "error": err,
+              }
+              return out
+
+          results = []
+          success = None
+          for model in candidates[:8]:
+              print("PROBE_START", model, flush=True)
+              result = post(model)
+              results.append(result)
+              print("PROBE_RESULT", json.dumps(result, ensure_ascii=False), flush=True)
+              if result.get("http_status") == 200 and result.get("snippet"):
+                  success = result
+                  break
+
+          open("/tmp/or-probe-results.json", "w").write(json.dumps(results, indent=2))
+          if success:
+              print("PROBE_SUCCESS", json.dumps(success, ensure_ascii=False))
+          else:
+              print("PROBE_FAILED")
+          PY
+
+          echo "===== listen address final ====="
+          ss -ltn | awk 'NR==1 || /:20128/'
+          echo "===== health final ====="
+          curl -sS --max-time 5 http://127.0.0.1:20128/api/monitoring/health; echo
+          echo FREE_PROBE_STEP_DONE
+          # scrub header file
+          rm -f /tmp/or-auth-header /tmp/or-add-out.json
+          REMOTE
