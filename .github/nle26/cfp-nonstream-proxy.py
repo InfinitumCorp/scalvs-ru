@@ -9,6 +9,7 @@ Code can keep the agent loop going. Bind is 127.0.0.1 only. Never logs secrets.
 from __future__ import annotations
 
 import json
+import os
 import time
 import re
 import sys
@@ -25,8 +26,13 @@ CFP_MAX_CHARS = 5500
 STICKY = (
     "REQUIRED NEXT ACTION: Cargo test already passed. Do not re-run it. "
     "Implement Talk gaps (offline delivery, browser receipts, voice/video/PTT) in Aether Rust now. "
-    "Issued tool calls are executed; do not only print mcp_* text."
+    "Issued tool calls are executed; do not only print mcp_* text or restate a plan in prose. "
+    "If a find or directory listing already came back, read the named source files next "
+    "(lib.rs, session.rs, outbox.rs, and other hits) and start implementing."
 )
+CORE_SRC = "/home/yc-user/aether-build/aether/core/src"
+CORE_ROOT = "/home/yc-user/aether-build/aether/core"
+_LAST_COMPACT_BLOB = ""
 TOOL_RESULT_CAP = 1800
 
 
@@ -148,6 +154,36 @@ def compact_messages(messages: list) -> tuple[list, dict]:
         kept = body
 
     kept.append(sticky)
+    # Pin recent tool results so a mid-turn CFP/upstream 502 still feeds the
+    # find/listing back into the next official --continue compact.
+    pinned = [m for m in usable if m["content"].startswith("[tool result ")][-2:]
+    for tm in pinned:
+        if any(k["content"] == tm["content"] for k in kept):
+            continue
+        # Drop oldest non-instruction, non-sticky, non-tool messages until it fits.
+        def _can_drop(m: dict) -> bool:
+            if m is sticky or m.get("content") == STICKY:
+                return False
+            if m["content"].startswith("[tool result "):
+                return False
+            if last_instr is not None and m["content"] == last_instr["content"]:
+                return False
+            return True
+        while kept and sum(len(m["content"]) for m in kept) + len(tm["content"]) + 1 + len(STICKY) + 2 > CFP_MAX_CHARS:
+            drop_at = next((i for i, m in enumerate(kept) if _can_drop(m)), None)
+            if drop_at is None:
+                break
+            kept.pop(drop_at)
+        if sum(len(m["content"]) for m in kept) + len(tm["content"]) + 1 <= CFP_MAX_CHARS:
+            # Insert before the trailing STICKY if present, else append.
+            if kept and kept[-1].get("content") == STICKY:
+                kept.insert(-1, tm)
+            else:
+                kept.append(tm)
+    if not kept or kept[-1].get("content") != STICKY:
+        kept.append(sticky)
+    global _LAST_COMPACT_BLOB
+    _LAST_COMPACT_BLOB = "\n".join(m["content"] for m in kept)
     info = {
         "in_messages": len(messages),
         "usable": len(usable),
@@ -670,10 +706,102 @@ def _extract_execute_blocks(text: str) -> tuple[str, list]:
     return text, calls
 
 
-def extract_tool_calls(text: str) -> tuple[str, list]:
+
+def _paths_in_text(text: str) -> list[str]:
+    if not text:
+        return []
+    return re.findall(
+        r"(?:/home/yc-user/aether-build/aether/[A-Za-z0-9_./-]+|(?:\./)?src/[A-Za-z0-9_./-]+)(?:\.(?:rs|toml|md))",
+        text,
+    )
+
+
+def _resolve_core_file(name: str, context: str = "") -> str | None:
+    """Resolve a bare source name against a find listing, then the core tree."""
+    base = (name or "").strip().strip("`").lstrip("./")
+    if not base or ".." in base.split("/"):
+        return None
+    if not re.search(r"\.(?:rs|toml|md)$", base, re.I):
+        return None
+    ctx = context or ""
+    hits = []
+    for p in _paths_in_text(ctx):
+        norm = p[2:] if p.startswith("./") else p
+        if norm.endswith("/" + base) or norm.endswith(base) and (
+            len(norm) == len(base) or norm[-len(base) - 1] == "/"
+        ):
+            if not norm.startswith("/"):
+                if norm.startswith("src/"):
+                    norm = CORE_ROOT + "/" + norm
+                else:
+                    norm = CORE_SRC + "/" + norm
+            hits.append(norm)
+    if hits:
+        hits.sort(key=lambda p: (0 if "/src/" in p else 1, len(p)))
+        return hits[0]
+    for root in (CORE_SRC, CORE_ROOT, os.path.join(CORE_ROOT, "src")):
+        if not os.path.isdir(root):
+            continue
+        direct = os.path.join(root, base)
+        if os.path.isfile(direct):
+            return direct
+        for dirpath, dirnames, files in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in {"target", ".git"}]
+            if os.path.basename(base) in files and (base == os.path.basename(base) or dirpath.endswith(os.path.dirname(base))):
+                return os.path.join(dirpath, os.path.basename(base))
+    if base.startswith("src/"):
+        return CORE_ROOT + "/" + base
+    if "/" not in base:
+        return CORE_SRC + "/" + base
+    return CORE_SRC + "/" + base
+
+
+def _extract_prose_reads(text: str, context: str = "") -> tuple[str, list]:
+    """Lift markdown plans such as:
+
+    **Action:**
+    Read `lib.rs` and `outbox.rs` to understand the current message persistence and session structure.
+
+    Read `outbox.rs` and `session.rs` to understand the current message model.
+    Read `lib.rs`, `session.rs`, and `outbox.rs` to understand the current message model.
+    """
+    calls: list[dict] = []
+    spans: list[tuple[int, int]] = []
+    pat = re.compile(
+        r"(?im)^[ \t]*Read\s+("
+        r"`[^`]+\.(?:rs|toml|md)`"
+        r"(?:\s*,\s*`[^`]+\.(?:rs|toml|md)`)*"
+        r"(?:\s*,?\s+and\s+`[^`]+\.(?:rs|toml|md)`)?)",
+    )
+    seen: set[str] = set()
+    for m in pat.finditer(text):
+        names = re.findall(r"`([^`]+)`", m.group(1) or "")
+        added = False
+        for name in names:
+            path = _resolve_core_file(name, context)
+            if not path or path in seen:
+                continue
+            canon = _canonical_tool("read_file", {"path": path})
+            if canon:
+                calls.append(canon)
+                seen.add(path)
+                added = True
+        if added:
+            spans.append(m.span())
+    if calls:
+        new = text
+        for a, b in reversed(spans):
+            new = new[:a] + new[b:]
+        text = new.strip()
+    return text, calls
+
+
+def extract_tool_calls(text: str, context: str | None = None) -> tuple[str, list]:
     """Lift common CFP text envelopes into OpenAI tool_calls. Conservative."""
     if not text or not text.strip():
         return text or "", []
+    if context is None:
+        context = _LAST_COMPACT_BLOB
     original = text
     calls: list[dict] = []
 
@@ -803,6 +931,8 @@ def extract_tool_calls(text: str) -> tuple[str, list]:
         text, calls = _extract_plan_tool_lines(text)
     if not calls:
         text, calls = _extract_execute_blocks(text)
+    if not calls:
+        text, calls = _extract_prose_reads(text, context or "")
 
     # Remap mcp_* names from any earlier lift path into official Qwen tools.
     normalized = []
@@ -1290,6 +1420,66 @@ def _selftest() -> int:
     assert "aether/core" in a.get("command", "") and "head -30" in a.get("command", ""), a
     assert a.get("description") == "Explore core Rust source files", a
     assert "I'll implement" in text
+
+    # Prose/markdown read plans from post-13:35 Europe/Moscow turns, resolved via a find listing.
+    find_ctx = (
+        "/home/yc-user/aether-build/aether/core/src/lib.rs\n"
+        "/home/yc-user/aether-build/aether/core/src/session.rs\n"
+        "/home/yc-user/aether-build/aether/core/src/outbox.rs\n"
+        "/home/yc-user/aether-build/aether/core/src/vault.rs\n"
+    )
+    prose = (
+        "I will read the core library file and the existing session/outbox modules "
+        "to understand the architecture before implementing the Talk gaps.\n\n"
+        "**Memory:**\n"
+        "- Date: 2026-12-01T10:34:41.298Z.\n"
+        "- Cargo test passed (97 lib + 5 bin).\n"
+        "- Task: Implement Talk gaps (offline delivery, receipts, PTT/Voice/Video) "
+        "in Rust using Noise XX + ML-KEM-768. Keep UI/UX unchanged. No ads/Stripe/HRVST.\n\n"
+        "**Action:**\n"
+        "Read `lib.rs` and `outbox.rs` to understand the current message persistence and session structure.\n"
+    )
+    text, calls = extract_tool_calls(prose, context=find_ctx)
+    paths = [json.loads(c["arguments"]).get("path") or "" for c in calls]
+    assert [c["name"] for c in calls] == ["read_file", "read_file"], calls
+    assert paths == [
+        "/home/yc-user/aether-build/aether/core/src/lib.rs",
+        "/home/yc-user/aether-build/aether/core/src/outbox.rs",
+    ], paths
+    assert "I will read" in text
+    text, calls = extract_tool_calls(
+        "Read `outbox.rs` and `session.rs` to understand the current message model.\n",
+        context=find_ctx,
+    )
+    paths = [json.loads(c["arguments"]).get("path") or "" for c in calls]
+    assert [os.path.basename(p) for p in paths] == ["outbox.rs", "session.rs"], paths
+    text, calls = extract_tool_calls(
+        "Read `lib.rs`, `session.rs`, and `outbox.rs` to understand the current message model.\n",
+        context=find_ctx,
+    )
+    paths = [json.loads(c["arguments"]).get("path") or "" for c in calls]
+    assert [os.path.basename(p) for p in paths] == ["lib.rs", "session.rs", "outbox.rs"], paths
+    text, calls = extract_tool_calls(
+        "Read `lib.rs` to see the public API and module organization.\n",
+        context=find_ctx,
+    )
+    assert len(calls) == 1 and calls[0]["name"] == "read_file", calls
+    assert json.loads(calls[0]["arguments"])["path"].endswith("/src/lib.rs")
+
+    # compact keeps a prior find/tool result across a large --continue instruction (post-502).
+    listing = "[tool result name=run_shell_command id=call_x]\n" + find_ctx + ("src/foo.rs\n" * 40)
+    huge = "PAD " * 3000 + "\nRequired: implement Talk gaps now."
+    kept, info = compact_messages([
+        {"role": "user", "content": huge},
+        {"role": "assistant", "content": "[assistant requested tools: run_shell_command]"},
+        {"role": "tool", "name": "run_shell_command", "tool_call_id": "call_x", "content": find_ctx + ("src/foo.rs\n" * 40)},
+    ])
+    blob = "\n".join(m["content"] for m in kept)
+    assert "lib.rs" in blob and "outbox.rs" in blob, blob[:500]
+    assert "[tool result" in blob
+    assert "REQUIRED NEXT ACTION" in blob
+    assert "find or directory listing already came back" in blob
+    assert info["out_chars"] <= 5500
 
     # compact keeps action at the end under cap
     long = "PAD " * 3000 + "\nRequired: run cargo test and implement Talk gaps."
