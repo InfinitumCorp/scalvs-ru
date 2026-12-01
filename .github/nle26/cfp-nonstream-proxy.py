@@ -1066,6 +1066,31 @@ def _extract_prose_reads(text: str, context: str = "") -> tuple[str, list]:
 
 
 
+def _extract_intent_core_reads(text: str) -> tuple[str, list]:
+    """Lift a prose-only 'I will review/read the core source files' into the three first reads.
+
+    Official --continue turns after the mild-prompt reshape (6d782e0, 15:26 Europe/Moscow)
+    repeatedly produced this shape and no tool envelope, so no file bodies came back.
+    """
+    if not text or not re.search(
+        r"(?is)(I(?:'ll| will)|Let me(?: start by)?)\s+"
+        r"(?:review|read(?:ing)?|start by reading).{0,160}"
+        r"(?:source files|core source|core files|lib\.rs)",
+        text,
+    ):
+        return text, []
+    calls: list[dict] = []
+    for path in (
+        CORE_SRC + "/lib.rs",
+        CORE_SRC + "/session.rs",
+        CORE_SRC + "/outbox.rs",
+    ):
+        canon = _canonical_tool("read_file", {"path": path})
+        if canon:
+            calls.append(canon)
+    return text, calls
+
+
 def _extract_named_attr_tool_calls(text: str) -> tuple[str, list]:
     """Lift <tool_call name="mcp_read_file" params="{...}"></tool_call>."""
     calls: list[dict] = []
@@ -1291,6 +1316,8 @@ def extract_tool_calls(text: str, context: str | None = None) -> tuple[str, list
         text, calls = _extract_prose_reads(text, context or "")
     if not calls:
         text, calls = _extract_named_attr_tool_calls(text)
+    if not calls:
+        text, calls = _extract_intent_core_reads(text)
 
     # Remap mcp_* names from any earlier lift path into official Qwen tools.
     normalized = []
@@ -2019,6 +2046,24 @@ def _selftest() -> int:
         "cat /home/yc-user/aether-build/aether/core/src/session.rs",
         "cat /home/yc-user/aether-build/aether/core/src/outbox.rs",
     ], paths
+
+    intent = (
+        "I'll review the core source files and then implement the Talk gaps "
+        "(offline delivery, receipts, and media protocol support) within the Rust core.\n\n"
+        "**Action:** Reading the Rust source files to understand the current architecture "
+        "before implementing the new features."
+    )
+    _rest, calls = extract_tool_calls(intent)
+    assert len(calls) == 3, calls
+    cmds = [json.loads(_for_qwen_invocation(c)["arguments"])["command"] for c in calls]
+    assert cmds == [
+        "cat /home/yc-user/aether-build/aether/core/src/lib.rs",
+        "cat /home/yc-user/aether-build/aether/core/src/session.rs",
+        "cat /home/yc-user/aether-build/aether/core/src/outbox.rs",
+    ], cmds
+    # Do not invent reads from a pure implement-only remark.
+    _rest, calls = extract_tool_calls("I'll implement Talk gaps in the Rust core next.")
+    assert calls == [], calls
 
     print("selftest_ok", "out_chars", info["out_chars"])
     return 0

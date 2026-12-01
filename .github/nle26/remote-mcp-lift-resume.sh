@@ -123,11 +123,10 @@ git -C "$ROOT/aether" rev-parse HEAD
 git -C "$ROOT/aether" status -sb
 git -C "$ROOT/aether" log --oneline -3
 
-echo "---- source-body evidence (sanitized; no secrets) ----"
+echo "---- source-body evidence (sanitized; no secrets; last-turn only) ----"
 EVID_FILES=()
 [ -f "$ROOT/state/last-turn.raw" ] && EVID_FILES+=("$ROOT/state/last-turn.raw")
 [ -f "$ROOT/state/last-turn.txt" ] && EVID_FILES+=("$ROOT/state/last-turn.txt")
-[ -f "$LOG" ] && EVID_FILES+=("$LOG")
 if [ ${#EVID_FILES[@]} -gt 0 ]; then
   if grep -Eaq 'pub |fn |use crate|struct |impl |mod ' "${EVID_FILES[@]}"; then
     echo "SOURCE_BODY_TOKENS=1"
