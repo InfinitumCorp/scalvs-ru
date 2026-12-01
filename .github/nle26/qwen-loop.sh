@@ -80,6 +80,7 @@ ${last_note}
 
 Required next action:
 - If priority-1 cargo test results are already in STATUS.md, do not re-run cargo test unless you just edited Rust and need to verify a fix. Immediately implement Talk gaps in Aether (durable offline delivery, browser receipts, voice/video/PTT) using Aether's Rust core and protocol (Noise XX + ML-KEM-768). Do not replace that with FabriC's ratchet. Keep ÆTHER MIL branding and the existing visual design; do not restyle UIs. Commercial features (ads, \$FAB/Plus/Stripe, commercial HRVST, Twilio PSTN, paid APIs) stay gated off in MIL builds. Skip Android assembleDebug (no NDK/Java; do not download SDKs).
+- Do not apt-get, apt, or download Android SDKs or SDKs of any kind. A C toolchain (cc) is provided on the host when the STATUS.md cargo section says so; if cc is still missing, record that blocker in STATUS.md and stop retrying package installs.
 - If cargo test is not recorded in STATUS.md, run: cd /home/yc-user/aether-build/aether/core && CARGO_BUILD_JOBS=1 cargo test
 - After a concrete action, update /home/yc-user/aether-build/state/STATUS.md with Europe/Moscow timestamps, what you did, results, and the next step. Commit locally on feat/aether-full-build when a coherent unit is complete. No secrets in git. Do not merge to main or merge existing PRs. Do not push unless a credential already exists.
 - Use CARGO_BUILD_JOBS=1. Watch disk and RAM. Work nonstop. Do not wait for a human. Do not print secrets.

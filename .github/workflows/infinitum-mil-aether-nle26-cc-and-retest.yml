@@ -1,0 +1,260 @@
+name: infinitum-mil-aether-nle26-cc-and-retest
+
+# Temporary dispatch-only: install a C toolchain so cargo test can link,
+# re-run priority-1 cargo test, refresh STATUS.md, deploy bash-fence tool
+# lifting, and leave the action-first Qwen loop running.
+# Does not change deploy-yandex.yml. Does not open ports. Never prints secrets.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cc-and-retest:
+    name: install cc, rerun cargo test, resume loop
+    runs-on: [self-hosted, yandex-ru, russia-web]
+    timeout-minutes: 45
+    steps:
+      - name: Checkout NLE-26 scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/nle26
+          sparse-checkout-cone-mode: true
+      - name: Install cc if needed, cargo test, resume
+        env:
+          SSH_KEY: ${{ secrets.YANDEX_INFINITUM_SSH }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SSH_KEY:-}" ]; then echo "missing required secrets"; exit 1; fi
+          umask 077
+          KEY=$(mktemp)
+          printf '%s\n' "$SSH_KEY" > "$KEY"
+          chmod 600 "$KEY"
+          cleanup() { rm -f "$KEY"; rm -rf /tmp/mil-cc-debs; }
+          trap cleanup EXIT
+          SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=120)
+          STAGE=/tmp/nle26-cc-stage
+          rm -rf "$STAGE"; mkdir -p "$STAGE"
+          cp -a "$GITHUB_WORKSPACE/.github/nle26/." "$STAGE/"
+          python3 "$STAGE/cfp-nonstream-proxy.py" --selftest
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'mkdir -p /tmp/mil-nle26-stage /tmp/mil-cc-debs /home/yc-user/aether-build/bin /home/yc-user/aether-build/state /home/yc-user/aether-build/logs'
+          scp -q "${SSH_OPTS[@]}" "$STAGE/cfp-nonstream-proxy.py" "$STAGE/qwen-loop.sh" yc-user@10.130.0.12:/tmp/mil-nle26-stage/
+
+          echo "==== probe and try apt (no proxy) ===="
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'bash -s' << 'REMOTE' | tee /tmp/mil-cc-probe.txt
+          set -euo pipefail
+          ts() { TZ=Europe/Moscow date '+%Y-%m-%d %H:%M:%S Europe/Moscow'; }
+          echo "PROBE_START $(ts)"
+          systemctl --user stop aether-qwen-code.service || true
+          sleep 2
+          echo "SERVICE_STOPPED=$(systemctl --user is-active aether-qwen-code.service || true)"
+          python3 -m py_compile /tmp/mil-nle26-stage/cfp-nonstream-proxy.py
+          python3 /tmp/mil-nle26-stage/cfp-nonstream-proxy.py --selftest
+          bash -n /tmp/mil-nle26-stage/qwen-loop.sh
+          cp -a /tmp/mil-nle26-stage/cfp-nonstream-proxy.py /home/yc-user/aether-build/bin/cfp-nonstream-proxy.py
+          chmod 755 /home/yc-user/aether-build/bin/cfp-nonstream-proxy.py
+          cp -a /tmp/mil-nle26-stage/qwen-loop.sh /home/yc-user/aether-build/bin/qwen-loop.sh
+          chmod 700 /home/yc-user/aether-build/bin/qwen-loop.sh
+          systemctl --user restart cfp-nonstream-proxy.service
+          sleep 1
+          systemctl --user is-active cfp-nonstream-proxy.service
+          . /etc/os-release
+          echo "OS=$PRETTY_NAME CODENAME=${VERSION_CODENAME:-} ARCH=$(dpkg --print-architecture)"
+          echo "CC_PATH=$(command -v cc || true)"
+          echo "GCC_PATH=$(command -v gcc || true)"
+          echo "LD_PATH=$(command -v ld || true)"
+          echo "SUDO_N=$(sudo -n true 2>/dev/null && echo yes || echo no)"
+          awk '/MemAvailable:|MemTotal:|SwapFree:/ {print}' /proc/meminfo
+          df -hT /
+          if command -v cc >/dev/null 2>&1 && command -v ld >/dev/null 2>&1; then
+            echo "CC_STATUS=already-present"
+            cc -v 2>&1 | tail -n 2
+            exit 0
+          fi
+          if sudo -n true 2>/dev/null; then
+            echo "trying sudo apt without proxy"
+            set +e
+            sudo -n env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy \
+              apt-get update -y
+            apt_rc=$?
+            set -e
+            echo "APT_UPDATE_RC=$apt_rc"
+            if [ "$apt_rc" -eq 0 ]; then
+              set +e
+              sudo -n env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy \
+                apt-get install -y --no-install-recommends gcc g++ make libc6-dev binutils
+              inst_rc=$?
+              set -e
+              echo "APT_INSTALL_RC=$inst_rc"
+              if [ "$inst_rc" -eq 0 ] && command -v cc >/dev/null 2>&1; then
+                echo "CC_STATUS=installed-apt"
+                cc -v 2>&1 | tail -n 2
+                exit 0
+              fi
+            fi
+            echo "CC_STATUS=need-debs"
+          else
+            echo "CC_STATUS=need-debs-no-sudo"
+          fi
+          cat /etc/os-release
+          dpkg --print-architecture
+          REMOTE
+
+          if grep -q 'CC_STATUS=need-debs' /tmp/mil-cc-probe.txt && ! grep -q 'CC_STATUS=need-debs-no-sudo' /tmp/mil-cc-probe.txt; then
+            echo "==== download toolchain debs on russia-web ===="
+            mkdir -p /tmp/mil-cc-debs
+            CODENAME=$(awk -F= '/^VERSION_CODENAME=/{gsub(/"/,"");print $2}' /tmp/mil-cc-probe.txt | tail -n 1)
+            ARCH=$(grep -E '^OS=|^amd64|^arm64|^CC_STATUS' -n /tmp/mil-cc-probe.txt >/dev/null; awk '/^ARCH=/{print}' /tmp/mil-cc-probe.txt | tail -n1)
+            # OS line has ARCH=
+            ARCH=$(sed -n 's/.*ARCH=//p' /tmp/mil-cc-probe.txt | tail -n 1)
+            echo "MIL_CODENAME=${CODENAME:-unknown} MIL_ARCH=${ARCH:-unknown}"
+            RUNNER_CODENAME=$(. /etc/os-release; echo "${VERSION_CODENAME:-}")
+            echo "RUNNER_CODENAME=$RUNNER_CODENAME $(. /etc/os-release; echo "$PRETTY_NAME")"
+            set +e
+            if [ -n "$CODENAME" ] && [ "$RUNNER_CODENAME" = "$CODENAME" ]; then
+              cd /tmp/mil-cc-debs
+              # print-uris works without installing; download listed debs
+              apt-get --print-uris -y --no-install-recommends install gcc g++ make libc6-dev binutils 2>/tmp/apt-uris.err \
+                | awk -F"'" '/^'\''http/{print $2}' | tee /tmp/mil-cc-uris.txt
+              if [ -s /tmp/mil-cc-uris.txt ]; then
+                while read -r url; do
+                  echo "GET $url"
+                  curl -fsSL -o "/tmp/mil-cc-debs/$(basename "${url%%\?*}")" "$url" || apt-get download "$(basename "$url" | cut -d_ -f1)" || true
+                done < /tmp/mil-cc-uris.txt
+              else
+                echo "print-uris failed:"; cat /tmp/apt-uris.err | tail -n 20
+              fi
+            fi
+            set -e
+            ls -l /tmp/mil-cc-debs | head -n 40
+            if ls /tmp/mil-cc-debs/*.deb >/dev/null 2>&1; then
+              scp -q "${SSH_OPTS[@]}" /tmp/mil-cc-debs/*.deb yc-user@10.130.0.12:/tmp/mil-cc-debs/
+              ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'bash -s' << 'REMOTE'
+              set -euo pipefail
+              echo "DEB_COUNT=$(ls /tmp/mil-cc-debs/*.deb 2>/dev/null | wc -l)"
+              sudo -n env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY dpkg -i /tmp/mil-cc-debs/*.deb || sudo -n env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY apt-get -f install -y --no-install-recommends || true
+              echo "CC_PATH=$(command -v cc || true)"
+              if command -v cc >/dev/null 2>&1; then echo "CC_STATUS=installed-debs"; cc -v 2>&1 | tail -n 2; else echo "CC_STATUS=still-missing"; fi
+              REMOTE
+            else
+              echo "no debs downloaded on runner"
+            fi
+          fi
+
+          echo "==== cargo test and resume loop ===="
+          ssh "${SSH_OPTS[@]}" -o ServerAliveInterval=15 -o ServerAliveCountMax=120 yc-user@10.130.0.12 'bash -s' << 'REMOTE'
+          set -euo pipefail
+          export PATH="$HOME/.npm-global/bin:$HOME/.local/node/bin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+          ROOT=/home/yc-user/aether-build
+          ts() { TZ=Europe/Moscow date '+%Y-%m-%d %H:%M:%S Europe/Moscow'; }
+          echo "RETEST_START $(ts)"
+          echo "CC_PATH=$(command -v cc || true)"
+          echo "GCC_PATH=$(command -v gcc || true)"
+          # keep qwen stopped during cargo
+          systemctl --user stop aether-qwen-code.service || true
+          source "$ROOT/bin/qwen-env.sh"
+          export CARGO_BUILD_JOBS=1
+          export CARGO_TERM_COLOR=never
+          export CARGO_INCREMENTAL=0
+          CARGO_LOG="$ROOT/logs/cargo-test-core.log"
+          echo "CARGO_TEST_START $(ts)"
+          set +e
+          if command -v cc >/dev/null 2>&1; then
+            ( cd "$ROOT/aether/core" && timeout 28m cargo test ) >"$CARGO_LOG" 2>&1
+            cargo_rc=$?
+          else
+            echo "cc still missing; not starting a doomed cargo test" | tee "$CARGO_LOG"
+            cargo_rc=127
+          fi
+          set -e
+          echo "CARGO_TEST_EXIT=$cargo_rc $(ts)"
+          echo "---- cargo test tail ----"
+          tail -n 80 "$CARGO_LOG"
+          awk '/MemAvailable:|SwapFree:/ {print}' /proc/meminfo
+          df -hT /
+          if [ "$cargo_rc" -eq 0 ]; then cargo_result="PASS"; elif [ "$cargo_rc" -eq 124 ]; then cargo_result="TIMEOUT after 28m"; elif [ "$cargo_rc" -eq 127 ]; then cargo_result="BLOCKED no cc"; else cargo_result="FAIL exit $cargo_rc"; fi
+          echo "CARGO_RESULT=$cargo_result"
+          SHA=$(git -C "$ROOT/aether" rev-parse HEAD)
+          BRANCH=$(git -C "$ROOT/aether" branch --show-current)
+          NOW=$(ts)
+          CC_LINE=$(command -v cc || echo missing)
+          python3 - << PY
+          from pathlib import Path
+          import os, textwrap, subprocess
+          now = os.environ.get("NOW") or """${NOW}"""
+          result = """${cargo_result}"""
+          sha = """${SHA}"""
+          branch = """${BRANCH}"""
+          cc = """${CC_LINE}"""
+          log = Path("$CARGO_LOG")
+          tail = log.read_text(errors="replace").splitlines()[-50:]
+          body = f"""# NLE-26 STATUS
+
+          Updated: {now}
+
+          - Host: Infinitum MIL (guest hostname may be infinitum-odin)
+          - Branch: {branch} at {sha}
+          - Working tree at this stamp: local feat/aether-full-build (no push expected)
+          - Model path: Qwen Code 0.29.1 -> loopback non-stream proxy 127.0.0.1:20129 -> OmniRoute 127.0.0.1:20128 -> cfp/moonshotai/kimi-k2.6 (free). Chrome wrapper unchanged. Ports 22 and 20128 were not opened.
+          - C toolchain: {cc}
+
+          ## Priority 1: cargo test (core)
+
+          Earlier attempt at 2026-12-01 10:59:25 Europe/Moscow failed with: linker \`cc\` not found (exit 101).
+          A C toolchain was then installed if the host allowed it (apt without proxy, or debs copied from russia-web). Android SDKs were not downloaded.
+
+          Command: \`cd /home/yc-user/aether-build/aether/core && CARGO_BUILD_JOBS=1 timeout 28m cargo test\`
+          Re-run around: {now}
+          Result: {result}
+          Full log: /home/yc-user/aether-build/logs/cargo-test-core.log
+
+          \`\`\`
+          """ + "\n".join(tail) + """
+          \`\`\`
+
+          Android assembleDebug: SKIPPED (no NDK/Java; do not download SDKs).
+          Web WASM: not run yet.
+
+          ## Next required action (for Qwen Code)
+
+          Do not only re-read NLE-26.md or this STATUS.md. Do not apt-get or download SDKs.
+          If cargo test passed, implement Talk gaps (durable offline delivery, browser receipts, voice/video/PTT) in Aether using the Rust core and Noise XX + ML-KEM-768. Do not use FabriC's ratchet, do not restyle the UI, keep commercial features gated off in MIL builds.
+          If cargo test failed and cc is present, diagnose and fix test failures on this branch if RAM/disk allow, then re-run \`CARGO_BUILD_JOBS=1 cargo test\` in core/.
+          If cc is still missing, record the blocker and work on pure-Rust source changes that do not require linking, or wait; do not retry package installs.
+          Update this file after each concrete action. Commit locally on feat/aether-full-build when a coherent unit is complete. No secrets in git. Do not merge PRs or push to main.
+          """
+          # un-indent in case
+          Path("/home/yc-user/aether-build/state/STATUS.md").write_text(textwrap.dedent(body).lstrip()+"\n")
+          print("STATUS_BYTES", Path("/home/yc-user/aether-build/state/STATUS.md").stat().st_size)
+          PY
+          echo "---- STATUS.md head ----"
+          sed -n '1,40p' "$ROOT/state/STATUS.md"
+          rm -f "$ROOT/state/session-started" "$ROOT/state/first-turn-done" "$ROOT/state/last-turn.txt" "$ROOT/state/last-turn.raw"
+          systemctl --user daemon-reload
+          systemctl --user reset-failed aether-qwen-code.service 2>/dev/null || true
+          systemctl --user restart aether-qwen-code.service
+          sleep 5
+          echo "SERVICE_STARTED=$(systemctl --user is-active aether-qwen-code.service)"
+          systemctl --user is-active cfp-nonstream-proxy.service
+          echo "---- wait 150s for a turn that executes a command ----"
+          sleep 150
+          echo "---- service ----"
+          systemctl --user status aether-qwen-code.service --no-pager -l | head -20
+          pgrep -af 'qwen-loop|qwen |cargo |rustc |cc |gcc ' | sed -E 's/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g' | cut -c1-300 || true
+          echo "---- proxy journal (lifted tool calls) ----"
+          journalctl --user -u cfp-nonstream-proxy.service -n 40 --no-pager | sed -E 's/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g' | tail -n 40
+          echo "---- new log tail ----"
+          sed -E 's/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g' "$ROOT/logs/qwen-loop.log" | tail -n 100
+          echo "---- last-turn excerpt ----"
+          if [ -f "$ROOT/state/last-turn.txt" ]; then sed -E 's/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g' "$ROOT/state/last-turn.txt" | tail -n 50; else echo "last-turn.txt not yet"; fi
+          echo "---- git ----"
+          git -C "$ROOT/aether" status -sb
+          git -C "$ROOT/aether" log --oneline -3
+          awk '/MemAvailable:|SwapFree:/ {print}' /proc/meminfo
+          df -hT /
+          ss -ltn | grep -E '20128|20129'
+          echo "RETEST_DONE $(ts)"
+          REMOTE
+          echo "CC_RETEST_JOB_DONE"

@@ -255,7 +255,92 @@ def extract_tool_calls(text: str) -> tuple[str, list]:
         if calls:
             text = re.sub(r"<tool_call>[\s\S]*?</tool_call>", "", original).strip()
 
+    # run_shell_command(command="...", ...) or write_file(...) as plain text
+    if not calls:
+        for tm in re.finditer(
+            r"\b(run_shell_command|write_file|read_file|replace|list_directory|glob|grep_search|read_many_files)\s*\((.*?)\)",
+            text,
+            re.S,
+        ):
+            name = tm.group(1)
+            raw_args = tm.group(2)
+            args = _parse_fn_args(raw_args)
+            if name == "run_shell_command" and not str(args.get("command") or "").strip():
+                continue
+            if name in {"write_file", "replace", "read_file"} and not (
+                args.get("path") or args.get("file_path") or args.get("old_string") or args.get("new_string")
+            ):
+                continue
+            calls.append({"name": name, "arguments": _as_args(args)})
+        if calls:
+            text = re.sub(
+                r"\b(run_shell_command|write_file|read_file|replace|list_directory|glob|grep_search|read_many_files)\s*\((.*?)\)",
+                "",
+                text,
+                flags=re.S,
+            ).strip()
+
+    # Markdown shell fences (what CFP models actually emit when tools[] are dropped)
+    if not calls:
+        fm = re.search(r"```(?:bash|sh|shell|zsh|console)\s*\n([\s\S]*?)```", text, re.I)
+        if fm:
+            cmd = _clean_shell_fence(fm.group(1))
+            if cmd:
+                calls.append({
+                    "name": "run_shell_command",
+                    "arguments": _as_args({"command": cmd, "description": "command from model shell fence"}),
+                })
+                text = (text[: fm.start()] + text[fm.end() :]).strip()
+
     return text, calls
+
+
+def _clean_shell_fence(body: str) -> str:
+    lines = []
+    for ln in (body or "").splitlines():
+        s = ln.rstrip()
+        if re.match(r"^\s*#", s) and not lines:
+            continue
+        if re.match(r"^\s*\$\s+", s):
+            s = re.sub(r"^\s*\$\s+", "", s)
+        lines.append(s)
+    cmd = "\n".join(lines).strip()
+    if not cmd or len(cmd) > 8000:
+        return ""
+    return cmd
+
+
+def _parse_fn_args(raw: str) -> dict:
+    raw = (raw or "").strip()
+    if not raw:
+        return {}
+    if raw.startswith("{"):
+        try:
+            obj = json.loads(raw)
+            return obj if isinstance(obj, dict) else {}
+        except Exception:
+            pass
+    args = {}
+    token = re.compile(
+        r"""([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|(true|false|null|[0-9]+))"""
+    )
+    for km in token.finditer(raw):
+        key = km.group(1)
+        if km.group(2) is not None:
+            args[key] = bytes(km.group(2), "utf-8").decode("unicode_escape")
+        elif km.group(3) is not None:
+            args[key] = km.group(3)
+        else:
+            tok = km.group(4)
+            if tok == "true":
+                args[key] = True
+            elif tok == "false":
+                args[key] = False
+            elif tok == "null":
+                args[key] = None
+            else:
+                args[key] = int(tok)
+    return args
 
 
 def sse_pack(obj: dict) -> bytes:
@@ -408,5 +493,41 @@ def main() -> None:
     httpd.serve_forever()
 
 
+def _selftest() -> int:
+    # JSON tool_calls envelope
+    _, calls = extract_tool_calls('tool_calls: [{"name": "read_file", "arguments": {"path": "x.rs"}}]')
+    assert calls and calls[0]["name"] == "read_file", calls
+    # <tool_call> fence
+    _, calls = extract_tool_calls("<tool_call>read_file(path=\"NLE-26.md\")</tool_call>")
+    assert calls and calls[0]["name"] == "read_file", calls
+    # fenced JSON
+    _, calls = extract_tool_calls('```json\n{"name":"run_shell_command","arguments":{"command":"ls"}}\n```')
+    assert calls and calls[0]["name"] == "run_shell_command", calls
+    # bash fence (the no-work cycle format)
+    text, calls = extract_tool_calls(
+        "I'll run the tests now.\n\n```bash\ncd /home/yc-user/aether-build/aether/core && CARGO_BUILD_JOBS=1 cargo test\n```\n"
+    )
+    assert len(calls) == 1, calls
+    assert calls[0]["name"] == "run_shell_command"
+    args = json.loads(calls[0]["arguments"])
+    assert "cargo test" in args["command"], args
+    assert "I'll run the tests now." in text
+    # plain run_shell_command(...)
+    _, calls = extract_tool_calls('run_shell_command(command="git status", is_background=false)')
+    assert calls[0]["name"] == "run_shell_command"
+    assert json.loads(calls[0]["arguments"])["command"] == "git status"
+    # compact keeps action at the end under cap
+    long = "PAD " * 3000 + "\nRequired: run cargo test and implement Talk gaps."
+    kept, info = compact_messages([{"role": "user", "content": long}])
+    blob = "\n".join(m["content"] for m in kept)
+    assert "run cargo test" in blob
+    assert "REQUIRED NEXT ACTION" in blob
+    assert info["out_chars"] <= 5500
+    print("selftest_ok", "out_chars", info["out_chars"])
+    return 0
+
+
 if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        raise SystemExit(_selftest())
     main()
