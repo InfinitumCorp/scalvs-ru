@@ -524,6 +524,48 @@ def _extract_tool_call_tags(text: str) -> tuple[str, list]:
     return text, calls
 
 
+
+def _extract_named_json_envelopes(text: str) -> tuple[str, list]:
+    """Lift `mcp_execute_command` {"command": "..."} and bare name-then-JSON lines."""
+    calls: list[dict] = []
+    spans: list[tuple[int, int]] = []
+    name_re = re.compile(
+        r"`?(mcp_[A-Za-z0-9_]+|run_shell_command|read_file|write_file|list_directory|execute_command)`?\s*[:：]?\s*",
+        re.I,
+    )
+    pos = 0
+    while pos < len(text):
+        m = name_re.search(text, pos)
+        if not m:
+            break
+        ws = text[m.end():]
+        stripped = ws.lstrip()
+        if not stripped.startswith("{"):
+            pos = m.end()
+            continue
+        pad = len(ws) - len(stripped)
+        try:
+            obj, n = json.JSONDecoder().raw_decode(stripped)
+        except Exception:
+            pos = m.end()
+            continue
+        if not isinstance(obj, dict):
+            pos = m.end()
+            continue
+        canon = _canonical_tool(m.group(1), obj)
+        end = m.end() + pad + n
+        if canon:
+            calls.append(canon)
+            spans.append((m.start(), end))
+        pos = max(end, m.end() + 1)
+    if calls:
+        new = text
+        for a, b in reversed(spans):
+            new = new[:a] + new[b:]
+        text = new.strip()
+    return text, calls
+
+
 def extract_tool_calls(text: str) -> tuple[str, list]:
     """Lift common CFP text envelopes into OpenAI tool_calls. Conservative."""
     if not text or not text.strip():
@@ -588,6 +630,9 @@ def extract_tool_calls(text: str) -> tuple[str, list]:
                 else:
                     text = ""
 
+    # `mcp_execute_command` {"command": "..."} (current loop format)
+    if not calls:
+        text, calls = _extract_named_json_envelopes(text)
     # <tool_call>name(k=v, ...)</tool_call> including mashed mcp_* key="value" forms
     if not calls:
         text, calls = _extract_tool_call_tags(text)
@@ -1045,6 +1090,20 @@ def _selftest() -> int:
     assert calls[0]["name"] == "run_shell_command", calls
     a = json.loads(calls[0]["arguments"])
     assert "ls -la" in a["command"] and "core/src" in a["command"], a
+    # Backtick name + JSON, two tools in one message (post-early-SSE loop format)
+    text, calls = extract_tool_calls(
+        "Starting with exploration of the Rust core directory structure:\n"
+        '`mcp_execute_command` {"command": "ls -la /home/yc-user/aether-build/aether/core/"}\n'
+        '`mcp_read_file` {"path": "/home/yc-user/aether-build/aether/core/Cargo.toml"}\n'
+    )
+    names = [c["name"] for c in calls]
+    assert "run_shell_command" in names, calls
+    assert "read_file" in names, calls
+    cmds = [json.loads(c["arguments"]) for c in calls]
+    assert any("ls -la" in str(x.get("command") or "") for x in cmds), cmds
+    assert any("Cargo.toml" in str(x.get("path") or x.get("file_path") or "") for x in cmds), cmds
+    assert "exploration" in text
+
     # compact keeps action at the end under cap
     long = "PAD " * 3000 + "\nRequired: run cargo test and implement Talk gaps."
     kept, info = compact_messages([{"role": "user", "content": long}])
