@@ -1,0 +1,15 @@
+[Unit]
+Description=Loopback OmniRoute stream-coalesce proxy for Qwen Code
+After=omniroute.service default.target
+Wants=omniroute.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/yc-user/aether-build
+ExecStart=/usr/bin/python3 /home/yc-user/aether-build/bin/cfp-nonstream-proxy.py
+Restart=always
+RestartSec=3
+Environment=HOME=/home/yc-user
+
+[Install]
+WantedBy=default.target

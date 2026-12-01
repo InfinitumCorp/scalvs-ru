@@ -3,7 +3,7 @@
 umask 077
 export HOME="${HOME:-/home/yc-user}"
 export PATH="$HOME/.npm-global/bin:$HOME/.local/node/bin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
-export OPENAI_BASE_URL="http://127.0.0.1:20128/v1"
+export OPENAI_BASE_URL="http://127.0.0.1:20129/v1"
 export OPENAI_MODEL="cfp/moonshotai/kimi-k2.6"
 export http_proxy="http://10.131.0.24:8888"
 export https_proxy="http://10.131.0.24:8888"

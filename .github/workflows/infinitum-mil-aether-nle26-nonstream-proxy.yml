@@ -1,0 +1,196 @@
+name: infinitum-mil-aether-nle26-nonstream-proxy
+
+# Temporary dispatch-only: install a loopback-only stream-coalesce proxy
+# (127.0.0.1:20129 -> 127.0.0.1:20128) so Qwen Code's stream:true requests
+# complete as non-streaming CFP chats, then resume the NLE-26 loop.
+# Does not change deploy-yandex.yml, OmniRoute bind, or the Chrome wrapper.
+# Never prints secrets. Does not open ports off loopback.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install-proxy-and-resume:
+    name: install loopback nonstream proxy and resume
+    runs-on: [self-hosted, yandex-ru, russia-web]
+    timeout-minutes: 30
+    steps:
+      - name: Checkout NLE-26 scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/nle26
+          sparse-checkout-cone-mode: true
+      - name: Copy, probe, resume
+        env:
+          SSH_KEY: ${{ secrets.YANDEX_INFINITUM_SSH }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SSH_KEY:-}" ]; then echo "missing required secrets"; exit 1; fi
+          umask 077
+          KEY=$(mktemp)
+          printf '%s\n' "$SSH_KEY" > "$KEY"
+          chmod 600 "$KEY"
+          cleanup() { rm -f "$KEY"; }
+          trap cleanup EXIT
+          SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=40)
+          STAGE=/tmp/nle26-proxy-stage
+          rm -rf "$STAGE"; mkdir -p "$STAGE"
+          cp -a "$GITHUB_WORKSPACE/.github/nle26/." "$STAGE/"
+          chmod 700 "$STAGE"/*.sh "$STAGE"/*.py 2>/dev/null || true
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'mkdir -p /tmp/mil-nle26-stage /home/yc-user/aether-build/bin /home/yc-user/.config/systemd/user'
+          scp -q "${SSH_OPTS[@]}" \
+            "$STAGE/qwen-env.sh" "$STAGE/qwen-loop.sh" "$STAGE/settings.json" \
+            "$STAGE/cfp-nonstream-proxy.py" "$STAGE/cfp-nonstream-proxy.service" \
+            "$STAGE/qwenlike-probe.py" \
+            yc-user@10.130.0.12:/tmp/mil-nle26-stage/
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'bash -s' << 'REMOTE'
+          set -euo pipefail
+          umask 077
+          export PATH="$HOME/.npm-global/bin:$HOME/.local/node/bin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+          ROOT=/home/yc-user/aether-build
+          ts() { date "+%Y-%m-%d %H:%M:%S Europe/Moscow"; }
+          echo "PROXY_FIX_START $(ts)"
+          systemctl --user stop aether-qwen-code.service || true
+          sleep 2
+          echo "SERVICE_STOPPED=$(systemctl --user is-active aether-qwen-code.service || true)"
+          ss -ltn | grep -E "20128|20129" || true
+          if ! ss -ltn | grep -q "127.0.0.1:20128"; then echo "ERROR omniroute bind"; exit 21; fi
+          WRAP=$(grep "^CLOUDFLARE_PLAYGROUND_CHROME_PATH=" "$HOME/.omniroute/.env" 2>/dev/null | head -1 | cut -d= -f2- || true)
+          echo "chrome_wrapper=${WRAP:-unset} exists=$([ -n "$WRAP" ] && [ -e "$WRAP" ] && echo yes || echo no)"
+          timeout 5 bash -c "echo >/dev/tcp/10.131.0.24/8888" 2>/dev/null && echo "proxy_tcp=ok" || echo "proxy_tcp=FAILED"
+
+          cp -a /tmp/mil-nle26-stage/cfp-nonstream-proxy.py "$ROOT/bin/cfp-nonstream-proxy.py"
+          chmod 755 "$ROOT/bin/cfp-nonstream-proxy.py"
+          cp -a /tmp/mil-nle26-stage/cfp-nonstream-proxy.service "$HOME/.config/systemd/user/cfp-nonstream-proxy.service"
+          cp -a /tmp/mil-nle26-stage/qwen-env.sh "$ROOT/bin/qwen-env.sh"
+          cp -a /tmp/mil-nle26-stage/qwen-loop.sh "$ROOT/bin/qwen-loop.sh"
+          chmod 700 "$ROOT/bin/qwen-env.sh" "$ROOT/bin/qwen-loop.sh"
+          cp -a /tmp/mil-nle26-stage/settings.json "$HOME/.qwen/settings.json"
+          chmod 600 "$HOME/.qwen/settings.json"
+          python3 -c "import json; print('settings_model='+json.load(open('$HOME/.qwen/settings.json'))['model']['name']); print('settings_url='+json.load(open('$HOME/.qwen/settings.json'))['modelProviders']['openai'][0]['baseUrl'])"
+
+          systemctl --user daemon-reload
+          systemctl --user enable --now cfp-nonstream-proxy.service
+          sleep 1
+          systemctl --user is-active cfp-nonstream-proxy.service
+          ss -ltn | grep 20129 || true
+          if ! ss -ltn | grep -q "127.0.0.1:20129"; then
+            echo "ERROR proxy not on loopback 20129"
+            systemctl --user status cfp-nonstream-proxy.service --no-pager -l | head -30
+            exit 26
+          fi
+          if ss -ltn | grep -E "0.0.0.0:20129|:::20129" | grep -v 127.0.0.1; then
+            echo "ERROR proxy exposed"; systemctl --user stop cfp-nonstream-proxy.service; exit 21
+          fi
+          echo "PROXY_BIND_OK"
+
+          # sanitize recent failed request from omniroute logs if present
+          python3 - << 'PY'
+          import re
+          from pathlib import Path
+          root=Path.home()/".omniroute"
+          rid="f1b3f5c0-b4c1-4085-abd0-6de1cb2e6ef9"
+          red=lambda s: re.sub(r"[Bb]earer [A-Za-z0-9._\-]+","Bearer ***REDACTED***", s)
+          hits=[]
+          for p in root.rglob("*"):
+              if p.is_file() and p.suffix in {".log",".jsonl",".txt"} and p.stat().st_size<80_000_000:
+                  try:
+                      for ln in p.read_text(errors="replace").splitlines():
+                          if rid in ln or "STREAM_EARLY" in ln or "non-ping SSE" in ln:
+                              hits.append((str(p), red(ln)[:400]))
+                  except Exception:
+                      pass
+          print(f"log_hits_for_failed_or_eof={len(hits)}")
+          for path,ln in hits[-15:]:
+              print(ln)
+          PY
+
+          # shellcheck disable=SC1091
+          source "$ROOT/bin/qwen-env.sh"
+          python3 /tmp/mil-nle26-stage/qwenlike-probe.py
+          # reset CFP breakers again in case probes tripped any
+          omniroute resilience reset --provider cloudflare-playground --all-cooldowns --yes 2>&1 | tail -8 || true
+
+          # Only resume if the proxy short or qwenlike stream probe succeeded.
+          # The probe script always exits 0; we grep its output from the same run via a stamp file? 
+          # Re-run a single confirm through the proxy with the short pointer (the loop's real shape).
+          python3 - << 'PY'
+          import json, os, time, urllib.request, urllib.error, sys
+          key=os.environ.get("OPENAI_API_KEY") or ""
+          if not key:
+              print("ERROR empty key"); sys.exit(24)
+          body={
+            "model":"cfp/moonshotai/kimi-k2.6",
+            "messages":[{"role":"user","content":
+              "Write a complete Rust function rust_clamp(x: i32, lo: i32, hi: i32) -> i32 "
+              "with a one-line docstring and three #[test] tests. Return only Rust source."}],
+            "max_tokens":800,
+            "stream":True,
+            "stream_options":{"include_usage":True},
+            "temperature":0.2,
+          }
+          req=urllib.request.Request(
+            "http://127.0.0.1:20129/v1/chat/completions",
+            data=json.dumps(body).encode(),
+            headers={"Authorization":f"Bearer {key}","Content-Type":"application/json","Accept":"text/event-stream"},
+            method="POST",
+          )
+          t0=time.time()
+          try:
+              resp=urllib.request.urlopen(req, timeout=180)
+              raw=resp.read().decode(); http=resp.status
+          except urllib.error.HTTPError as e:
+              raw=(e.read() or b"").decode(); http=e.code
+          elapsed=round(time.time()-t0,2)
+          useful=0; done=False; texts=[]; model=None; errors=[]
+          for block in raw.split("\n\n"):
+              data="\n".join(ln[5:].lstrip() for ln in block.splitlines() if ln.startswith("data:"))
+              if not data: continue
+              useful+=1
+              if data.strip()=="[DONE]":
+                  done=True; continue
+              try:
+                  obj=json.loads(data)
+              except Exception:
+                  continue
+              model=obj.get("model") or model
+              if obj.get("error"): errors.append(obj["error"])
+              try:
+                  d=obj["choices"][0].get("delta") or {}
+                  texts.append(d.get("content") or "")
+              except Exception:
+                  pass
+          text="".join(texts)
+          out={"name":"confirm_via_proxy","http_status":http,"elapsed_s":elapsed,"model":model,
+               "sse_useful":useful,"sse_done":done,"text_len":len(text),
+               "snippet":" ".join(text.split())[:240],"errors":errors[:2]}
+          print("CONFIRM "+json.dumps(out, ensure_ascii=False)[:2000])
+          if http!=200 or len(text)<40 or not done:
+              print("CONFIRM_FAILED")
+              sys.exit(25)
+          print("CONFIRM_OK")
+          PY
+
+          systemctl --user reset-failed aether-qwen-code.service 2>/dev/null || true
+          systemctl --user restart aether-qwen-code.service
+          sleep 3
+          echo "SERVICE_STARTED=$(systemctl --user is-active aether-qwen-code.service)"
+          echo "---- wait 90s ----"
+          sleep 90
+          systemctl --user status aether-qwen-code.service --no-pager -l | head -18
+          systemctl --user is-active cfp-nonstream-proxy.service
+          ss -ltn | grep -E "20128|20129" || true
+          echo "---- qwen-loop.log tail ----"
+          sed -E "s/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g" "$ROOT/logs/qwen-loop.log" | tail -n 40
+          echo "---- STATUS.md ----"
+          if [ -f "$ROOT/state/STATUS.md" ]; then cat "$ROOT/state/STATUS.md"; else echo "STATUS.md not yet written"; fi
+          git -C "$ROOT/aether" branch --show-current
+          git -C "$ROOT/aether" status -sb
+          awk "/MemTotal:|MemAvailable:|SwapFree:/ {print}" /proc/meminfo
+          df -hT /
+          echo "PROXY_FIX_DONE $(ts)"
+          REMOTE
+          echo "PROXY_JOB_DONE"

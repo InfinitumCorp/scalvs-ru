@@ -46,12 +46,12 @@ resource_gate() {
 
 omni_ok() {
   curl -fsS --max-time 5 --noproxy '*' http://127.0.0.1:20128/health >/dev/null 2>&1 \
-    || curl -fsS --max-time 5 --noproxy '*' http://127.0.0.1:20128/v1/models -o /dev/null -w '' -H 'Authorization: Bearer invalid' >/dev/null 2>&1
+    || curl -fsS --max-time 5 --noproxy '*' http://127.0.0.1:20129/v1/models -o /dev/null -w '' -H 'Authorization: Bearer invalid' >/dev/null 2>&1
   # /health is preferred; if it exists we're good. models with a dummy bearer may 401 which still means the server is up.
   local code
   code=$(curl -sS --max-time 5 --noproxy '*' -o /dev/null -w '%{http_code}' http://127.0.0.1:20128/health || true)
   if [ "$code" = "200" ]; then return 0; fi
-  code=$(curl -sS --max-time 5 --noproxy '*' -o /dev/null -w '%{http_code}' http://127.0.0.1:20128/v1/models -H "Authorization: Bearer ${OMNIROUTE_API_KEY}" || true)
+  code=$(curl -sS --max-time 5 --noproxy '*' -o /dev/null -w '%{http_code}' http://127.0.0.1:20129/v1/models -H "Authorization: Bearer ${OMNIROUTE_API_KEY}" || true)
   if [ "$code" = "200" ]; then return 0; fi
   echo "OmniRoute health check failed (http=$code)"
   return 1
@@ -96,11 +96,11 @@ while true; do
     echo "FIRST_TURN using full NLE-26 brief"
     "$QWEN_BIN" \
       --auth-type openai \
-      --openai-base-url "http://127.0.0.1:20128/v1" \
+      --openai-base-url "http://127.0.0.1:20129/v1" \
       --model cfp/moonshotai/kimi-k2.6 \
       --approval-mode yolo \
       "${INCLUDE_ARG[@]}" \
-      --prompt "$(cat "$ROOT/briefs/NLE-26.md")"
+      --prompt "Read /home/yc-user/aether-build/briefs/NLE-26.md and /home/yc-user/aether-build/state/STATUS.md if it exists, then execute that brief. Start with priority 1: cd /home/yc-user/aether-build/aether/core && cargo test (CARGO_BUILD_JOBS=1). Do not wait for a human. Do not print secrets. Update STATUS.md with Europe/Moscow timestamps."
     rc=$?
     echo "FIRST_TURN_EXIT=$rc $(ts)"
     if [ $rc -eq 0 ] || [ $rc -eq 53 ] || [ $rc -eq 55 ]; then
@@ -110,7 +110,7 @@ while true; do
     echo "CONTINUE_TURN=$turn"
     "$QWEN_BIN" \
       --auth-type openai \
-      --openai-base-url "http://127.0.0.1:20128/v1" \
+      --openai-base-url "http://127.0.0.1:20129/v1" \
       --model cfp/moonshotai/kimi-k2.6 \
       --approval-mode yolo \
       --continue \

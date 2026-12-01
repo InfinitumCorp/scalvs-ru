@@ -19,7 +19,7 @@
       {
         "id": "cfp/moonshotai/kimi-k2.6",
         "name": "OmniRoute CFP Kimi K2.6 (free)",
-        "baseUrl": "http://127.0.0.1:20128/v1",
+        "baseUrl": "http://127.0.0.1:20129/v1",
         "envKey": "OMNIROUTE_API_KEY",
         "wireApi": "chat-completions",
         "generationConfig": {
