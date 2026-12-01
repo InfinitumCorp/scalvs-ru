@@ -65,11 +65,12 @@ def _normalize(messages: list) -> list[dict]:
             name = msg.get("name") or msg.get("tool_name") or "tool"
             tid = msg.get("tool_call_id") or ""
             body = text.strip()
-            if len(body) > TOOL_RESULT_CAP:
+            raw_len = len(body)
+            if raw_len > TOOL_RESULT_CAP:
                 body = body[:TOOL_RESULT_CAP] + "\n...[tool result truncated]..."
-            if len(body) <= 400:
-                preview = body[:240].replace("\n", " ").replace("\r", " ")
-                sys.stderr.write("proxy tool_result_short name=%s chars=%s preview=%s\n" % (name, len(body), preview))
+            preview = body[:240].replace("\n", " ").replace("\r", " ")
+            kind = "short" if raw_len <= 400 else "long"
+            sys.stderr.write("proxy tool_result_%s name=%s chars=%s preview=%s\n" % (kind, name, raw_len, preview))
             text = f"[tool result name={name} id={tid}]\n{body}"
             role = "user"
         elif role not in ("user", "assistant"):
@@ -188,6 +189,13 @@ def compact_messages(messages: list) -> tuple[list, dict]:
         kept.append(sticky)
     global _LAST_COMPACT_BLOB
     _LAST_COMPACT_BLOB = "\n".join(m["content"] for m in kept)
+    previews = []
+    for m in usable:
+        body = m.get("content") or ""
+        if len(body) < 200:
+            continue
+        head = body[:180].replace("\n", "\\n")
+        previews.append({"role": m.get("role"), "chars": len(body), "head": head})
     info = {
         "in_messages": len(messages),
         "usable": len(usable),
@@ -197,6 +205,7 @@ def compact_messages(messages: list) -> tuple[list, dict]:
         "out_chars": sum(len(m["content"]) for m in kept),
         "sizes": sizes[:12],
         "sticky": True,
+        "previews": previews[:8],
     }
     return kept, info
 
@@ -1067,6 +1076,20 @@ def extract_tool_calls(text: str, context: str | None = None) -> tuple[str, list
                 })
                 text = (text[: fm.start()] + text[fm.end() :]).strip()
 
+    # Unlabeled fences whose body is clearly a shell command (current loop format:
+    # ```\ncd /home/yc-user/aether-build/aether/core/src && head -300 lib.rs\n```)
+    if not calls:
+        for fm in re.finditer(r"```(?:[ \t]*|[ \t]+(?:text|plaintext|cmd|command))?\n([\s\S]*?)```", text, re.I):
+            cmd = _clean_shell_fence(fm.group(1))
+            if not _looks_like_shell_cmd(cmd):
+                continue
+            calls.append({
+                "name": "run_shell_command",
+                "arguments": _as_args({"command": cmd, "description": "command from unlabeled shell fence"}),
+            })
+            text = (text[: fm.start()] + text[fm.end() :]).strip()
+            break
+
     if not calls:
         text, calls = _extract_mcp_envelopes(text)
     if not calls:
@@ -1096,6 +1119,22 @@ def extract_tool_calls(text: str, context: str | None = None) -> tuple[str, list
     calls = normalized
 
     return text, calls
+
+
+def _looks_like_shell_cmd(cmd: str) -> bool:
+    """True for unlabeled fences that are a shell command, not Rust/JSON/prose."""
+    body = (cmd or "").strip()
+    if not body or len(body) > 8000:
+        return False
+    first = body.splitlines()[0].strip()
+    if re.match(r"^(use |fn |pub |mod |impl |struct |enum |#\[|#!|\{|\[)", first):
+        return False
+    return bool(re.match(
+        r"^(cd |ls\b|cat |head |tail |find |sed |awk |rg |grep |git |wc |file |"
+        r"stat |tree |pwd\b|echo |mkdir |cp |mv |nl |tac |od |xxd |hexdump |"
+        r"python3? |node |timeout |rustc |wc\b)",
+        first,
+    ))
 
 
 def _clean_shell_fence(body: str) -> str:
@@ -1184,6 +1223,18 @@ def json_to_sse(payload: dict) -> bytes:
                 else:
                     log_names.append(inv["name"])
             sys.stderr.write("proxy lifted_tool_calls %s\n" % json.dumps(log_names))
+            cmds = []
+            for inv in invoked:
+                try:
+                    a = json.loads(inv["arguments"]) if isinstance(inv.get("arguments"), str) else (inv.get("arguments") or {})
+                except Exception:
+                    a = {}
+                if a.get("command"):
+                    cmds.append(str(a["command"])[:240])
+                elif a.get("file_path") or a.get("path"):
+                    cmds.append(str(a.get("file_path") or a.get("path")))
+            if cmds:
+                sys.stderr.write("proxy lifted_commands %s\n" % json.dumps(cmds))
         if content:
             chunks.append(sse_pack({**base, "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": None}]}))
         for i, tc in enumerate(tool_calls):
