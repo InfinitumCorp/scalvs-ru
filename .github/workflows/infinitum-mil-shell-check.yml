@@ -1,0 +1,38 @@
+name: infinitum-mil-shell-check
+
+# Temporary dispatch-only job so Infinitum MIL can be reached from the
+# existing russia-web runner on the Yandex VPC. Do not trigger on pull_request.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: reach infinitum-mil
+    runs-on: [self-hosted, yandex-ru, russia-web]
+    timeout-minutes: 5
+    steps:
+      - name: Local identity
+        run: |
+          set -euo pipefail
+          echo "user=$(whoami) host=$(hostname) pwd=$PWD"
+          ip -4 -brief addr || true
+          echo "ssh dir (names only):"
+          ls -la ~/.ssh 2>/dev/null | awk '{print $1,$5,$9}' || true
+          echo "yc-user ssh (names only):"
+          sudo -n ls -la /home/yc-user/.ssh 2>/dev/null | awk '{print $1,$5,$9}' || echo "no sudo or no dir"
+
+      - name: SSH to infinitum-mil
+        run: |
+          set -euo pipefail
+          try() {
+            echo "TRY $*"
+            ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 "$@" 'echo CONNECTED; hostname; ip -4 -brief addr'
+          }
+          try yc-user@10.130.0.12 || \
+          try -i "$HOME/.ssh/id_ed25519" yc-user@10.130.0.12 || \
+          try -i "$HOME/.ssh/id_rsa" yc-user@10.130.0.12 || \
+          sudo -n -u yc-user ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 yc-user@10.130.0.12 'echo CONNECTED_AS_YC; hostname' || \
+          { echo "ALL SSH ATTEMPTS FAILED"; exit 1; }
