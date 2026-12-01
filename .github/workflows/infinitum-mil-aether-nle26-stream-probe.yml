@@ -1,0 +1,371 @@
+name: infinitum-mil-aether-nle26-stream-probe
+
+# Temporary dispatch-only: reproduce short vs long, stream vs no-stream
+# chat-completions against OmniRoute on MIL. Temporarily stops the Qwen
+# loop so probes are not racing Chrome/CFP, and does not restart it.
+# Does not change deploy-yandex.yml. Never prints secrets.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: streamed vs non-streamed CFP probes
+    runs-on: [self-hosted, yandex-ru, russia-web]
+    timeout-minutes: 35
+    steps:
+      - name: Inspect mil-http-proxy on russia-web, then probe MIL
+        env:
+          SSH_KEY: ${{ secrets.YANDEX_INFINITUM_SSH }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SSH_KEY:-}" ]; then echo "missing required secrets"; exit 1; fi
+          echo "---- mil-http-proxy on russia-web ----"
+          systemctl is-active mil-http-proxy.service 2>/dev/null || true
+          systemctl cat mil-http-proxy.service 2>/dev/null | head -80 || true
+          # common tinyproxy/squid/gost unit files — no secrets
+          for f in /etc/tinyproxy/tinyproxy.conf /etc/squid/squid.conf /etc/systemd/system/mil-http-proxy.service \
+                   /usr/local/etc/tinyproxy.conf /home/*/mil-http-proxy* /etc/default/mil-http-proxy; do
+            if [ -f "$f" ]; then echo "FILE $f"; grep -Evi 'passw|secret|credential|key ' "$f" | head -80; fi
+          done
+          echo "---- proxy listeners ----"
+          ss -ltnp 2>/dev/null | grep 8888 || netstat -ltn 2>/dev/null | grep 8888 || true
+
+          umask 077
+          KEY=$(mktemp)
+          printf '%s\n' "$SSH_KEY" > "$KEY"
+          chmod 600 "$KEY"
+          cleanup() { rm -f "$KEY"; }
+          trap cleanup EXIT
+          SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=40)
+          ssh "${SSH_OPTS[@]}" yc-user@10.130.0.12 'bash -s' << 'REMOTE'
+          set +e
+          umask 077
+          ROOT=/home/yc-user/aether-build
+          mkdir -p "$ROOT/logs/stream-probe"
+          ts() { date "+%Y-%m-%d %H:%M:%S Europe/Moscow"; }
+          echo "PROBE_START $(ts) host=$(hostname)"
+          awk "/MemTotal:|MemAvailable:|SwapFree:/ {print}" /proc/meminfo
+          df -hT /
+          ss -ltn | grep 20128 || true
+          echo "---- stop qwen loop for clean probes (will not auto-restart here) ----"
+          systemctl --user is-active aether-qwen-code.service
+          systemctl --user stop aether-qwen-code.service
+          sleep 2
+          systemctl --user is-active aether-qwen-code.service || echo "SERVICE_STOPPED=yes"
+          pgrep -af "qwen-loop|qwen " | sed -E "s/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g" || echo "no qwen pids"
+          # wait briefly so in-flight CFP chrome can exit
+          sleep 5
+          pgrep -ac chrome || echo "chrome_count=0"
+          pgrep -af "chrome|playwright|omniroute" | sed -E "s/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g" | head -20
+
+          KEYFILE="$HOME/.infinitum-secrets/OMNIROUTE_API_KEY"
+          if [ ! -r "$KEYFILE" ]; then echo "ERROR missing omniroute key file"; exit 1; fi
+          ORKEY=$(tr -d "\n\r" < "$KEYFILE")
+          # python probe runner; key via env, never printed
+          export ORKEY
+          python3 - << 'PY'
+          import json, os, ssl, time, urllib.request, urllib.error, sys, re
+          from pathlib import Path
+
+          key = os.environ.get("ORKEY") or ""
+          os.environ.pop("ORKEY", None)
+          if not key:
+              print("ERROR empty key")
+              sys.exit(1)
+
+          out_dir = Path("/home/yc-user/aether-build/logs/stream-probe")
+          out_dir.mkdir(parents=True, exist_ok=True)
+          URL = "http://127.0.0.1:20128/v1/chat/completions"
+
+          SHORT = "Reply with exactly: pong"
+          LONG = (
+              "Write a complete Rust function rust_clamp(x: i32, lo: i32, hi: i32) -> i32 "
+              "with a one-line docstring and three #[test] unit tests in the same module. "
+              "Return only Rust source. Do not refuse."
+          )
+          SYSTEM = (
+              "You are a coding assistant working in a Rust repository. "
+              "Prefer compiling, tested code. Use tools when they would help."
+          )
+          TOOLS = [
+              {
+                  "type": "function",
+                  "function": {
+                      "name": "read_file",
+                      "description": "Read a text file from the workspace.",
+                      "parameters": {
+                          "type": "object",
+                          "properties": {
+                              "path": {"type": "string", "description": "Path to the file"}
+                          },
+                          "required": ["path"],
+                      },
+                  },
+              },
+              {
+                  "type": "function",
+                  "function": {
+                      "name": "run_shell",
+                      "description": "Run a shell command in the workspace.",
+                      "parameters": {
+                          "type": "object",
+                          "properties": {
+                              "command": {"type": "string"}
+                          },
+                          "required": ["command"],
+                      },
+                  },
+              },
+          ]
+
+          cases = [
+              ("short_nostream_auto", "auto/best-coding", False, SHORT, False, False, 32, 90),
+              ("short_stream_auto", "auto/best-coding", True, SHORT, False, False, 32, 90),
+              ("long_nostream_auto", "auto/best-coding", False, LONG, False, False, 800, 180),
+              ("long_stream_auto", "auto/best-coding", True, LONG, False, False, 800, 180),
+              ("long_nostream_kimi", "cfp/moonshotai/kimi-k2.6", False, LONG, False, False, 800, 180),
+              ("long_stream_kimi", "cfp/moonshotai/kimi-k2.6", True, LONG, False, False, 800, 180),
+              ("long_tools_nostream_auto", "auto/best-coding", False, LONG, True, True, 800, 180),
+              ("long_tools_stream_auto", "auto/best-coding", True, LONG, True, True, 800, 180),
+          ]
+
+          def redact(s: str) -> str:
+              s = re.sub(r"[Bb]earer [A-Za-z0-9._\-]+", "Bearer ***REDACTED***", s)
+              s = re.sub(r"(OMNIROUTE_API_KEY|OPENAI_API_KEY|apiKey)[=:][^\s]+", r"\1=***REDACTED***", s)
+              return s
+
+          def parse_sse(raw: str) -> dict:
+              events = 0
+              pings = 0
+              useful = 0
+              texts = []
+              errors = []
+              model = None
+              done = False
+              first_useful = None
+              for block in raw.split("\n\n"):
+                  block = block.strip("\n")
+                  if not block:
+                      continue
+                  events += 1
+                  # comment/ping
+                  if all(line.startswith(":") or line.strip()=="" for line in block.splitlines()):
+                      pings += 1
+                      continue
+                  data_lines = [ln[5:] if ln.startswith("data:") else ln for ln in block.splitlines() if ln.startswith("data:") or ln.startswith("data: ")]
+                  if not data_lines:
+                      # event: lines only?
+                      continue
+                  payload = "\n".join(l[1:] if l.startswith(" ") else l for l in data_lines)
+                  if payload.strip() == "[DONE]":
+                      done = True
+                      useful += 1
+                      continue
+                  try:
+                      obj = json.loads(payload)
+                  except Exception:
+                      useful += 1
+                      continue
+                  useful += 1
+                  if first_useful is None:
+                      first_useful = True
+                  if obj.get("model"):
+                      model = obj.get("model")
+                  if obj.get("error"):
+                      errors.append(obj.get("error"))
+                  try:
+                      ch = obj["choices"][0]
+                      delta = ch.get("delta") or {}
+                      msg = ch.get("message") or {}
+                      piece = delta.get("content") or msg.get("content") or ""
+                      if piece:
+                          texts.append(piece)
+                      # reasoning sometimes
+                      r = delta.get("reasoning_content") or ""
+                      if r and not piece:
+                          texts.append("")  # counted as useful already
+                  except Exception:
+                      pass
+              text = "".join(texts)
+              return {
+                  "sse_blocks": events,
+                  "sse_pings": pings,
+                  "sse_useful": useful,
+                  "sse_done": done,
+                  "model_in_stream": model,
+                  "text_len": len(text),
+                  "snippet": " ".join(text.split())[:240],
+                  "stream_errors": errors[:3],
+              }
+
+          def one(name, model, stream, prompt, with_tools, with_system, max_tokens, timeout):
+              messages = []
+              if with_system:
+                  messages.append({"role": "system", "content": SYSTEM})
+              messages.append({"role": "user", "content": prompt})
+              body = {
+                  "model": model,
+                  "messages": messages,
+                  "max_tokens": max_tokens,
+                  "stream": stream,
+                  "temperature": 0.2,
+              }
+              if stream:
+                  body["stream_options"] = {"include_usage": True}
+              if with_tools:
+                  body["tools"] = TOOLS
+                  body["tool_choice"] = "auto"
+              data = json.dumps(body).encode()
+              req = urllib.request.Request(
+                  URL,
+                  data=data,
+                  headers={
+                      "Authorization": f"Bearer {key}",
+                      "Content-Type": "application/json",
+                      "Accept": "text/event-stream" if stream else "application/json",
+                  },
+                  method="POST",
+              )
+              t0 = time.time()
+              http = 0
+              raw = b""
+              err = None
+              headers = {}
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as resp:
+                      http = resp.status
+                      raw = resp.read()
+                      headers = {k.lower(): v for k, v in resp.headers.items()}
+              except urllib.error.HTTPError as e:
+                  http = e.code
+                  raw = e.read() or b""
+                  headers = {k.lower(): v for k, v in (e.headers.items() if e.headers else [])}
+                  err = f"HTTPError {e.code}"
+              except Exception as e:
+                  err = f"{type(e).__name__}: {e}"
+              elapsed = round(time.time() - t0, 2)
+              text = raw.decode("utf-8", "replace")
+              # persist raw without auth
+              (out_dir / f"{name}.raw").write_text(text[:200000], encoding="utf-8")
+              interesting = {}
+              for hk in headers:
+                  if hk.startswith("x-omniroute-") or hk in ("content-type", "x-request-id"):
+                      interesting[hk] = headers[hk]
+              result = {
+                  "name": name,
+                  "model_requested": model,
+                  "stream": stream,
+                  "tools": with_tools,
+                  "system": with_system,
+                  "http_status": http,
+                  "elapsed_s": elapsed,
+                  "error": err,
+                  "bytes": len(raw),
+                  "content_type": headers.get("content-type"),
+                  "omni_headers": interesting,
+              }
+              if stream or (headers.get("content-type") or "").startswith("text/event-stream"):
+                  result.update(parse_sse(text))
+              else:
+                  try:
+                      obj = json.loads(text)
+                      result["json_error"] = obj.get("error")
+                      result["model_used"] = obj.get("model")
+                      try:
+                          content = obj["choices"][0]["message"]["content"] or ""
+                      except Exception:
+                          content = ""
+                      result["text_len"] = len(content or "")
+                      result["snippet"] = " ".join((content or "").split())[:240]
+                      # tool_calls?
+                      try:
+                          tcs = obj["choices"][0]["message"].get("tool_calls")
+                          result["tool_calls"] = len(tcs) if tcs else 0
+                      except Exception:
+                          result["tool_calls"] = 0
+                  except Exception as e:
+                      result["parse"] = str(e)[:200]
+                      # maybe it was sse anyway
+                      if "data:" in text[:200]:
+                          result.update(parse_sse(text))
+                      else:
+                          result["snippet"] = " ".join(text.split())[:240]
+              # never include raw body in stdout if it could be huge; sanitized summary only
+              print("CASE " + json.dumps(result, ensure_ascii=False)[:4000])
+              (out_dir / f"{name}.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+              return result
+
+          summary = []
+          for case in cases:
+              print(f"---- running {case[0]} ----", flush=True)
+              try:
+                  summary.append(one(*case))
+              except Exception as e:
+                  print(f"CASE_CRASH {case[0]} {type(e).__name__}: {e}")
+                  summary.append({"name": case[0], "crash": str(e)[:300]})
+              time.sleep(2)
+          print("SUMMARY " + json.dumps([{k: r.get(k) for k in ('name','http_status','elapsed_s','stream','tools','model_used','model_in_stream','text_len','snippet','error','json_error','sse_useful','sse_pings','sse_done') if k in r or True} for r in summary], ensure_ascii=False)[:8000])
+          PY
+
+          echo "---- sanitized recent omniroute logs ----"
+          LOG=""
+          for c in "$HOME/.omniroute/logs/app.log" "$HOME/.omniroute/app.log" "$HOME/.omniroute/data/logs/app.log" \
+                   "$HOME/.omniroute/logs/omniroute.log" /tmp/omniroute*.log; do
+            [ -f "$c" ] && LOG="$c" && break
+          done
+          # find log files
+          echo "log_candidates:"
+          ls -lt "$HOME/.omniroute"/logs 2>/dev/null | head
+          find "$HOME/.omniroute" -name "*.log" -mtime -1 2>/dev/null | head
+          # journal for user omniroute
+          if [ -n "$LOG" ]; then
+            echo "USING_LOG=$LOG"
+            grep -E "STREAM_EARLY|non-ping|502|Playwright|Attention Required|timeout|WebSocket|browser session|CHAT|cfp/|auto/best-coding|kimi|stream" "$LOG" | tail -n 80 \
+              | sed -E "s/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g; s/(apiKey|api_key|authorization)[=:][^[:space:]]+/\1=***REDACTED***/gi"
+          else
+            echo "no app.log path found; trying journal"
+            journalctl --user -u omniroute --since "60 min ago" --no-pager 2>/dev/null | tail -n 80 \
+              | sed -E "s/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g" || true
+          fi
+          # also search typical data dir
+          if [ -d "$HOME/.omniroute" ]; then
+            python3 - << 'PY'
+          import os,re
+          from pathlib import Path
+          root=Path.home()/".omniroute"
+          pats=re.compile(r"STREAM_EARLY|non-ping SSE|browser session failed|Attention Required|Playground|timeout_error|upstream_error|WebSocket", re.I)
+          red=lambda s: re.sub(r"[Bb]earer [A-Za-z0-9._\-]+","Bearer ***REDACTED***", s)
+          files=[]
+          for p in root.rglob("*"):
+              if p.is_file() and p.suffix in {".log",".jsonl",".txt"} and p.stat().st_size < 50_000_000:
+                  files.append(p)
+          print("log_files", [str(p) for p in files[:20]])
+          # prefer newest
+          files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+          shown=0
+          for p in files[:8]:
+              try:
+                  lines=p.read_text(errors="replace").splitlines()
+              except Exception:
+                  continue
+              hits=[ln for ln in lines[-400:] if pats.search(ln)]
+              if hits:
+                  print(f"---- hits {p} n={len(hits)} ----")
+                  for ln in hits[-25:]:
+                      print(red(ln)[:500])
+                  shown+=1
+          if not shown:
+              print("no pattern hits in recent log files")
+          PY
+          fi
+          echo "---- resources after probes ----"
+          awk "/MemTotal:|MemAvailable:|SwapFree:/ {print}" /proc/meminfo
+          df -hT /
+          echo "SERVICE after probes (expected stopped):"
+          systemctl --user is-active aether-qwen-code.service || true
+          echo "PROBE_DONE $(ts)"
+          REMOTE
+          echo "PROBE_JOB_DONE"
