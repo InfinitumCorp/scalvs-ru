@@ -17,8 +17,8 @@
   "modelProviders": {
     "openai": [
       {
-        "id": "cfp/zai-org/glm-5.2",
-        "name": "OmniRoute CFP GLM 5.2 (free)",
+        "id": "cfp/moonshotai/kimi-k2.7-code",
+        "name": "OmniRoute CFP Kimi K2.7 Code (free)",
         "baseUrl": "http://127.0.0.1:20129/v1",
         "envKey": "OMNIROUTE_API_KEY",
         "wireApi": "chat-completions",
@@ -31,7 +31,7 @@
     ]
   },
   "model": {
-    "name": "cfp/zai-org/glm-5.2",
+    "name": "cfp/moonshotai/kimi-k2.7-code",
     "generationConfig": {
       "timeout": 300000,
       "streamIdleTimeoutMs": 300000,

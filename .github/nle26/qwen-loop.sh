@@ -122,7 +122,7 @@ while true; do
   args=(
     --auth-type openai
     --openai-base-url "http://127.0.0.1:20129/v1"
-    --model cfp/zai-org/glm-5.2
+    --model cfp/moonshotai/kimi-k2.7-code
     --approval-mode yolo
     --max-session-turns 40
     --max-tool-calls 80

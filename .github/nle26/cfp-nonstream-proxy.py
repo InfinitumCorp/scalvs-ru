@@ -1872,6 +1872,24 @@ def _arg_path(c) -> str:
 
 
 def _selftest() -> int:
+    # Isolate from a live MIL core-sources-read flag so earlier read_file
+    # cases (including mcp_read of lib.rs) still assert a lift. Use a unique
+    # temp dir so a mid-test mark cannot leave a reusable flag path behind.
+    # Flag-on behavior is tested in the dedicated block at the end.
+    import tempfile
+    import shutil
+    global CORE_SOURCES_FLAG
+    _live_flag = CORE_SOURCES_FLAG
+    _tmpdir = tempfile.mkdtemp(prefix="nle26-selftest-")
+    CORE_SOURCES_FLAG = os.path.join(_tmpdir, "core-sources-read-absent")
+    try:
+        return _selftest_body()
+    finally:
+        CORE_SOURCES_FLAG = _live_flag
+        shutil.rmtree(_tmpdir, ignore_errors=True)
+
+
+def _selftest_body() -> int:
     # JSON tool_calls envelope
     _, calls = extract_tool_calls('tool_calls: [{"name": "read_file", "arguments": {"path": "x.rs"}}]')
     assert calls and calls[0]["name"] == "read_file", calls
@@ -2361,6 +2379,11 @@ def _selftest() -> int:
         _rest, calls = extract_tool_calls(
             "Action: Reading lib.rs to understand the API.\n"
             "Next: Read `session.rs` and `outbox.rs`."
+        )
+        assert calls == [], calls
+        # Official mcp_read of an already-fetched core file is also dropped.
+        _rest, calls = extract_tool_calls(
+            '<tool_call>mcp_read_filepath="/home/yc-user/aether-build/aether/core/src/lib.rs"</arg_value></tool_call>'
         )
         assert calls == [], calls
         # A well-formed write still lifts.

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Deploy mcp_* lifter on Infinitum MIL. Syntax-check first. Restart loop
 # only after the fix verifies. Never leave the service stopped. No secrets.
-set -uo pipefail
+set -euo pipefail
 export PATH="$HOME/.npm-global/bin:$HOME/.local/node/bin:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 ROOT=/home/yc-user/aether-build
 ts() { TZ=Europe/Moscow date '+%Y-%m-%d %H:%M:%S Europe/Moscow'; }
@@ -18,7 +18,7 @@ echo "---- pre-fix log pattern (sanitized) ----"
 if [ -f "$LOG" ]; then
   echo "prior_turn_exits=$(grep -cE 'TURN_EXIT=' "$LOG" || true)"
   grep -E 'QWEN_TURN=|TURN_EXIT=|TURN_HAD_WORK=|mcp_execute_command|mcp_read_file|Executing' "$LOG" | tail -n 50 \
-    | sed -E 's/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g'
+    | sed -E 's/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g' || true
 fi
 
 echo "---- pre-restart 502/health inspect (body discarded; no secrets) ----"
@@ -63,10 +63,10 @@ TZ=Europe/Moscow date '+%Y-%m-%d %H:%M:%S Europe/Moscow' > "$ROOT/state/core-sou
 # Reload proxy first (lifter lives here; bind/OmniRoute/Chrome unchanged), then the loop.
 # If restart fails, try again so we do not leave the loop stopped.
 restart_ok=0
-systemctl --user restart cfp-nonstream-proxy.service
+systemctl --user restart cfp-nonstream-proxy.service || true
 sleep 1
 echo "PROXY_AFTER_RESTART=$(systemctl --user is-active cfp-nonstream-proxy.service || true)"
-systemctl --user restart aether-qwen-code.service
+systemctl --user restart aether-qwen-code.service || true
 sleep 3
 if systemctl --user is-active --quiet aether-qwen-code.service; then
   restart_ok=1
@@ -105,12 +105,12 @@ echo "SSE_COMPLETE_OK_SEEN=$ok_seen $(ts)"
 echo "---- post-fix service ----"
 systemctl --user is-active aether-qwen-code.service cfp-nonstream-proxy.service || true
 echo "MAIN_PID_NOW=$(systemctl --user show -p MainPID --value aether-qwen-code.service)"
-systemctl --user status aether-qwen-code.service --no-pager -l | head -18
+systemctl --user status aether-qwen-code.service --no-pager -l | head -18 || true
 pgrep -af 'qwen-loop|qwen |cargo |rustc ' | sed -E 's/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g' | cut -c1-300 || true
 
 echo "---- proxy journal (look for lifted_tool_calls after restart) ----"
 journalctl --user -u cfp-nonstream-proxy.service --since "3 minutes ago" --no-pager \
-  | sed -E 's/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g' | tail -n 60
+  | sed -E 's/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g' | tail -n 60 || true
 
 echo "---- new loop log tail ----"
 sed -E 's/[Bb]earer [A-Za-z0-9._-]+/Bearer ***REDACTED***/g' "$LOG" | tail -n 120
