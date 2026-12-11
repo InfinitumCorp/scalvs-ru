@@ -1,9 +1,12 @@
-// Tiny persistent store. All state lives in the browser (localStorage);
+// Tiny persistent store. All state lives in the browser (localStorage), sealed at rest as
+// inf512-v1 envelopes (src/cryptostore.js) when the browser offers IndexedDB + WebCrypto;
 // balances and rewards are simulated — no blockchain, no real tokens.
 
 import { PLANS, TEMPLATES } from './data.js';
+import { sealLocal, openLocal } from './cryptostore.js';
 
 const KEY = 'scalvs.state.v1';
+const WHAT = 'state';
 const listeners = new Set();
 const creditMonth = () => new Date().toISOString().slice(0, 7);
 
@@ -61,8 +64,35 @@ function load() {
 
 let state = load();
 
+// Migration, on first write after boot: a plaintext state blob is replaced by an INF5
+// envelope as soon as the browser offers IndexedDB + WebCrypto; an envelope that fails
+// to open (e.g. site data partly cleared) is treated as absent, exactly like a corrupted
+// legacy blob today. Until the master is ready the store keeps the previous behaviour.
+(async () => {
+  const sealed = await openLocal(WHAT, typeof localStorage !== 'undefined' ? localStorage.getItem(KEY) : null);
+  if (sealed) {
+    try {
+      state = { ...state, ...JSON.parse(sealed) };
+      listeners.forEach((fn) => fn(state));
+    } catch { /* unopenable or corrupt: keep what plaintext offered */ }
+  }
+})();
+
 function persist() {
-  try { localStorage.setItem(KEY, JSON.stringify(state)); } catch { /* ignore */ }
+  const plain = JSON.stringify(state);
+  try {
+    // Write plaintext first (behaviour unchanged when sealing is unavailable), then
+    // overwrite with the INF5 envelope once the master is ready. Reads of either form work.
+    localStorage.setItem(KEY, plain);
+  } catch { /* ignore */ }
+  (async () => {
+    try {
+      const env = await sealLocal(WHAT, plain);
+      if (env) {
+        try { localStorage.setItem(KEY, env); } catch { /* ignore */ }
+      }
+    } catch { /* keep the plaintext copy */ }
+  })();
 }
 
 export const getState = () => {
